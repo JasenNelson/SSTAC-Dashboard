@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 
 import { R2GuidedReview } from '../R2GuidedReview';
@@ -48,15 +48,105 @@ it('keeps the exact paper readable when the state schema is unavailable', async 
   expect(fetchMock).toHaveBeenCalledTimes(2);
 });
 
-it('keeps the account-data notice in collapsed disclosures in the introduction and My Review', async () => {
+const EXACT_DATA_NOTICE = "Feedback is optional, linked to your account, and used for this paper review. If your account is permanently deleted, this guided review's drafts, submissions, completion, and events are removed. Soft deletion retains them until permanent deletion or a separately approved purge. This review does not authorize research export; any future export needs separate approval.";
+const EXACT_WORD_URL = 'https://docs.google.com/document/d/1xZWc-97mR3Kkb9ctx_y6Ls41cqAS8vdB/edit?usp=drivesdk&ouid=109316814201071314511&rtpof=true&sd=true';
+const EXACT_PDF_URL = 'https://drive.google.com/file/d/1Cne14mHEFc16vUIpLQesVOoYfCapJhV-/view?usp=drivesdk';
+
+it('keeps exactly one collapsed Feedback and privacy notice, beside Finish review in My Review', async () => {
   fetchMock.mockImplementation((url: string) => Promise.resolve(new Response(JSON.stringify(url.includes('/state?') ? stateResponse() : feedbackResponse()))));
-  render(<R2GuidedReview {...props} initialMode="my-review" />);
+  const { container } = render(<R2GuidedReview {...props} initialMode="my-review" />);
   expect(await screen.findByText('Review responses are not open right now. The paper remains readable.')).toBeInTheDocument();
   expect(screen.getByText('Review the proposed approach and share feedback where you have a view. All questions are optional.')).toBeInTheDocument();
-  expect(screen.getAllByText('How your feedback is used', { selector: 'summary' })).toHaveLength(2);
-  expect(screen.getAllByText('How your feedback is used', { selector: 'summary' }).every((summary) => !summary.closest('details')?.open)).toBe(true);
-  expect(screen.getAllByText(/Feedback is optional, linked to your account/)).toHaveLength(2);
-  expect(screen.getAllByText(/Soft deletion retains them until permanent deletion/)).toHaveLength(2);
+  expect(screen.queryByText('How your feedback is used')).not.toBeInTheDocument();
+  const summaries = screen.getAllByText('Feedback and privacy', { selector: 'summary' });
+  expect(summaries).toHaveLength(1);
+  const disclosure = summaries[0].closest('details')!;
+  expect(disclosure.open).toBe(false);
+  expect(container.querySelector('header')).not.toContainElement(disclosure);
+  const finishRow = screen.getByTestId('r2-finish-review');
+  expect(within(finishRow).getByRole('button', { name: 'Finish review' })).toBeInTheDocument();
+  expect(finishRow).toContainElement(disclosure);
+  expect(disclosure.querySelector('p')?.textContent).toBe(EXACT_DATA_NOTICE);
+  expect(screen.getAllByText(/Feedback is optional, linked to your account/)).toHaveLength(1);
+  expect(screen.getAllByText(/Soft deletion retains them until permanent deletion/)).toHaveLength(1);
+});
+
+it('declutters the header to one Download paper disclosure and the deep-dive link', async () => {
+  fetchMock.mockImplementation((url: string) => Promise.resolve(new Response(JSON.stringify(url.includes('/state?') ? stateResponse() : feedbackResponse()))));
+  const { container } = render(<R2GuidedReview {...props} />);
+  expect(await screen.findByText('Review responses are not open right now. The paper remains readable.')).toBeInTheDocument();
+  const header = container.querySelector('header')!;
+  for (const removed of ['Exact R2 paper', 'Paper source (Markdown)', 'What changed', 'How your feedback is used', 'Feedback and privacy', 'Paper (Word)', 'Paper (PDF)']) {
+    expect(screen.queryByText(removed)).not.toBeInTheDocument();
+  }
+  expect(screen.queryByRole('link', { name: /Markdown|What changed/, hidden: true })).not.toBeInTheDocument();
+  expect(container.querySelectorAll('a[href*="1NSQho8oLLEpUvXr6XsaAggnb77p3qNXh"], a[href*="1-Eh9Oe2vBTsGG75zcDqEAXJ9gOOU-cgf"]')).toHaveLength(0);
+  expect(screen.getAllByTestId('r2-download-paper')).toHaveLength(1);
+  const download = screen.getByTestId('r2-download-paper') as HTMLDetailsElement;
+  expect(header).toContainElement(download);
+  expect(download.tagName).toBe('DETAILS');
+  expect(download.open).toBe(false);
+  expect(within(download).getByText('Download paper', { selector: 'summary' })).toBeInTheDocument();
+  const links = within(download).getAllByRole('link', { hidden: true });
+  expect(links.map((link) => [link.textContent, link.getAttribute('aria-label'), link.getAttribute('href'), link.getAttribute('target'), link.getAttribute('rel')])).toEqual([
+    ['Word', 'Word version of the paper (opens in a new tab)', EXACT_WORD_URL, '_blank', 'noopener noreferrer'],
+    ['PDF', 'PDF version of the paper (opens in a new tab)', EXACT_PDF_URL, '_blank', 'noopener noreferrer'],
+  ]);
+  expect(within(download).getByRole('link', { name: 'Word version of the paper (opens in a new tab)', hidden: true })).toBeInTheDocument();
+  const deepDive = within(header).getByRole('link', { name: 'Scientific deep dive (v0.9.91)' });
+  expect(deepDive).toHaveAttribute('href', '/matrix-options/paper/v/v0.9.91');
+  expect(deepDive).not.toHaveAttribute('target');
+});
+
+it('closes the Download paper disclosure on Escape and returns focus to its summary', async () => {
+  fetchMock.mockImplementation((url: string) => Promise.resolve(new Response(JSON.stringify(url.includes('/state?') ? stateResponse() : feedbackResponse()))));
+  render(<R2GuidedReview {...props} />);
+  expect(await screen.findByText('Review responses are not open right now. The paper remains readable.')).toBeInTheDocument();
+  const download = screen.getByTestId('r2-download-paper') as HTMLDetailsElement;
+  download.open = true;
+  const pdf = within(download).getByRole('link', { name: 'PDF version of the paper (opens in a new tab)' });
+  pdf.focus();
+  const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+  pdf.dispatchEvent(escape);
+  expect(download.open).toBe(false);
+  expect(escape.defaultPrevented).toBe(true);
+  expect(within(download).getByText('Download paper', { selector: 'summary' })).toHaveFocus();
+  const ignored = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+  download.querySelector('summary')!.dispatchEvent(ignored);
+  expect(ignored.defaultPrevented).toBe(false);
+});
+
+it('light-dismisses the Download paper menu on an outside tap or focus move, but not inside it', async () => {
+  fetchMock.mockImplementation((url: string) => Promise.resolve(new Response(JSON.stringify(url.includes('/state?') ? stateResponse() : feedbackResponse()))));
+  const addListener = vi.spyOn(document, 'addEventListener');
+  const removeListener = vi.spyOn(document, 'removeEventListener');
+  onTestFinished(() => { addListener.mockRestore(); removeListener.mockRestore(); });
+  const view = render(<R2GuidedReview {...props} />);
+  expect(await screen.findByText('Review responses are not open right now. The paper remains readable.')).toBeInTheDocument();
+  const download = screen.getByTestId('r2-download-paper') as HTMLDetailsElement;
+  const summary = download.querySelector('summary')!;
+  const word = within(download).getByRole('link', { name: 'Word version of the paper (opens in a new tab)', hidden: true });
+  const pdf = within(download).getByRole('link', { name: 'PDF version of the paper (opens in a new tab)', hidden: true });
+  const deepDive = screen.getByRole('link', { name: 'Scientific deep dive (v0.9.91)' });
+  download.open = true;
+  fireEvent.pointerDown(word);
+  fireEvent.blur(word, { relatedTarget: pdf });
+  expect(download.open).toBe(true);
+  fireEvent.pointerDown(screen.getByText('Proposed framework'));
+  expect(download.open).toBe(false);
+  download.open = true;
+  fireEvent.blur(pdf, { relatedTarget: deepDive });
+  expect(download.open).toBe(false);
+  // Focus going nowhere (Safari does not focus a clicked link) must not close the menu mid-click.
+  download.open = true;
+  fireEvent.blur(summary, { relatedTarget: null });
+  expect(download.open).toBe(true);
+  fireEvent.pointerDown(summary);
+  expect(download.open).toBe(true);
+  const added = addListener.mock.calls.filter(([type, , options]) => type === 'pointerdown' && options === true).map(([, handler]) => handler);
+  expect(added).toHaveLength(1);
+  view.unmount();
+  expect(removeListener).toHaveBeenCalledWith('pointerdown', added[0], true);
 });
 
 it('hides guided state for an ineligible account while preserving paper access', async () => {

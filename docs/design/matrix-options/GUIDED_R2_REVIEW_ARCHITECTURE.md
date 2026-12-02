@@ -41,8 +41,13 @@ administrators see exactly what was saved and finished, and export it as a scope
 
 Accepted experience (component `R2GuidedReview`, `src/components/matrix-options/paper/R2GuidedReview.tsx`):
 
-- Header: "Matrix Options Paper" / "Phase 2 review draft", the optional-questions intro, a
-  "How your feedback is used" disclosure and reader links (`src/lib/matrix-options/paper/r2-reader-links.ts`).
+- Header: "Matrix Options Paper" / "Phase 2 review draft", the optional-questions intro, one
+  collapsed "Download paper" disclosure offering the Word and PDF reader files (their exact URLs
+  from `src/lib/matrix-options/paper/r2-reader-links.ts`, opened in a new tab with
+  `rel="noopener noreferrer"`; Escape, a tap outside it or moving focus to another element on the
+  page closes it) and the "Scientific deep dive (v0.9.91)" link. The
+  paper source Markdown and "What changed" entries stay in `r2-reader-links.ts` as release
+  provenance but are not shown here. The account-data notice is not in the header (section 5).
 - Three panels (`data-testid="r2-workspace-layout"`):
   - LEFT, navigation rail (`id="r2-navigation-rail"`, "Review navigation"): six focus areas with
     Not visited / Visited / Reviewed on this page status and a "N of 6 marked reviewed" progress
@@ -179,7 +184,9 @@ reviewed Supabase write gate in `CLAUDE.md`), and the tests that pin them (secti
   finished explicitly. Editing after finishing increments the entry revision and leaves the
   submitted values intact ("Changed since submit") until the reviewer finishes again.
 - The My Review page lists every area and comment with return links, the unsaved-change alert, both
-  Save all buttons, Finish review and "Last finished <time>".
+  Save all buttons, Finish review and "Last finished <time>". Beside Finish review sits the page's
+  only account-data notice: one collapsed "Feedback and privacy" disclosure carrying the exact
+  notice text (section 10).
 - Read-only notice when the release is not writable: "Review responses are not open right now. The
   paper remains readable."
 
@@ -312,7 +319,8 @@ content or UI change.
   guided targets and activation rows, legacy questions.
 - Soft deletion (`deleted_at` set) retains rows, but admission fails, so that account can no longer
   read through the own-read policies or write through the RPCs.
-- The reviewer-facing notice in `R2GuidedReview.tsx` states this (permanent deletion removes drafts,
+- The reviewer-facing notice in `R2GuidedReview.tsx` (the "Feedback and privacy" disclosure beside
+  Finish review on My Review) states this (permanent deletion removes drafts,
   submissions, completion and events; soft deletion retains them; no research export is
   authorized). Keep the notice and the cascade consistent.
 
