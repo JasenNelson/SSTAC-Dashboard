@@ -49,7 +49,7 @@ function DownloadPaperDisclosure() {
     if (event.key !== 'Escape' || !details?.open) return;
     event.preventDefault();
     details.open = false;
-    details.querySelector('summary')?.focus();
+    details.querySelector('summary')?.focus({ preventScroll: true });
   };
   // Light dismiss: the menu overlays the page, so a tap or focus move outside it closes it.
   const closeOnFocusOut = (event: FocusEvent<HTMLDetailsElement>) => {
