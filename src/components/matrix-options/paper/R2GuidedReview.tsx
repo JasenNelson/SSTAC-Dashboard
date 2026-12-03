@@ -1,8 +1,8 @@
 'use client';
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { CSSProperties, ReactNode } from 'react';
-import { ArrowRight, BookOpen, Check, Maximize2, MessageSquareText, Minimize2, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, RotateCcw, X } from 'lucide-react';
+import type { CSSProperties, FocusEvent, KeyboardEvent, ReactNode } from 'react';
+import { ArrowRight, Check, ChevronDown, Maximize2, MessageSquareText, Minimize2, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, RotateCcw, X } from 'lucide-react';
 
 import { GUIDED_R2_FOCUS_AREAS, GUIDED_R2_PROMPTS, GUIDED_R2_SECTION_ANCHORS, GUIDED_R2_TARGETS, type GuidedEntry, type GuidedTargetKind } from '@/lib/matrix-options/paper/guided-r2-contract';
 import { guidedR2DraftSetDigest } from '@/lib/matrix-options/paper/guided-r2-digest';
@@ -34,10 +34,53 @@ const secondaryActionClass = 'inline-flex min-h-[44px] items-center justify-cent
 interface QueueProgress { readonly saved: number; readonly total: number; readonly remaining: number; readonly waitingSeconds: number | null }
 const dataNotice = "Feedback is optional, linked to your account, and used for this paper review. If your account is permanently deleted, this guided review's drafts, submissions, completion, and events are removed. Soft deletion retains them until permanent deletion or a separately approved purge. This review does not authorize research export; any future export needs separate approval.";
 
-function FeedbackUseDisclosure() {
-  return <details className="group mt-2 max-w-3xl text-xs text-[var(--db-text-secondary)]">
-    <summary className="w-fit cursor-pointer rounded py-1 font-medium underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-[var(--db-focus-ring)]">How your feedback is used</summary>
-    <p className="mt-2 leading-relaxed">{dataNotice}</p>
+const disclosureSummaryClass = 'inline-flex min-h-[44px] w-fit cursor-pointer list-none items-center gap-1 rounded font-medium underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-[var(--db-focus-ring)] [&::-webkit-details-marker]:hidden';
+const disclosureChevron = <ChevronDown aria-hidden="true" className="h-4 w-4 shrink-0 transition-transform group-open:rotate-180 motion-reduce:transition-none" />;
+// Word and PDF only, with their exact reader-link URLs; r2-reader-links.ts keeps the full provenance list.
+const PAPER_DOWNLOADS = (['Word', 'PDF'] as const).flatMap((format) => {
+  const file = R2_READER_LINKS.files.find((candidate) => candidate.label === `Paper (${format})`);
+  return file ? [{ format, href: file.href }] : [];
+});
+
+function DownloadPaperDisclosure() {
+  const detailsRef = useRef<HTMLDetailsElement>(null);
+  const closeOnEscape = (event: KeyboardEvent<HTMLDetailsElement>) => {
+    const details = detailsRef.current;
+    if (event.key !== 'Escape' || !details?.open) return;
+    event.preventDefault();
+    details.open = false;
+    details.querySelector('summary')?.focus({ preventScroll: true });
+  };
+  // Light dismiss: the menu overlays the page, so a tap or focus move outside it closes it.
+  const closeOnFocusOut = (event: FocusEvent<HTMLDetailsElement>) => {
+    const details = detailsRef.current;
+    const next = event.relatedTarget;
+    // A null relatedTarget (focus went nowhere, e.g. Safari does not focus a clicked link) is left to
+    // the pointerdown-outside handler, so a mouse click on Word or PDF is never cancelled (as PaperPopover).
+    if (!details?.open || !(next instanceof Node) || details.contains(next)) return;
+    details.open = false;
+  };
+  useEffect(() => {
+    const closeOnOutsidePointer = (event: PointerEvent) => {
+      const details = detailsRef.current;
+      if (details?.open && !(event.target instanceof Node && details.contains(event.target))) details.open = false;
+    };
+    // Capture phase, as PaperPopover, so a stopPropagation elsewhere cannot keep the menu open.
+    document.addEventListener('pointerdown', closeOnOutsidePointer, true);
+    return () => document.removeEventListener('pointerdown', closeOnOutsidePointer, true);
+  }, []);
+  return <details ref={detailsRef} data-testid="r2-download-paper" onKeyDown={closeOnEscape} onBlur={closeOnFocusOut} className="group relative">
+    <summary className={disclosureSummaryClass}>Download paper{disclosureChevron}</summary>
+    <ul aria-label="Paper formats" className="absolute left-0 top-full z-[25] mt-1 min-w-48 rounded-md border border-[var(--db-border-strong)] bg-[var(--db-surface-raised)] p-1 text-sm text-[var(--db-text-primary)] shadow-[var(--db-shadow-2)]">
+      {PAPER_DOWNLOADS.map(({ format, href }) => <li key={format}><a href={href} target="_blank" rel="noopener noreferrer" aria-label={`${format} version of the paper (opens in a new tab)`} className="flex min-h-[44px] items-center rounded px-3 hover:bg-[var(--db-depth-2)] focus-visible:outline-2 focus-visible:outline-[var(--db-focus-ring)]">{format}</a></li>)}
+    </ul>
+  </details>;
+}
+
+function FeedbackPrivacyDisclosure() {
+  return <details data-testid="r2-feedback-privacy" className="group min-w-0 max-w-prose flex-1 basis-64 text-xs text-[var(--db-text-secondary)]">
+    <summary className={disclosureSummaryClass}>Feedback and privacy{disclosureChevron}</summary>
+    <p className="mt-1 leading-relaxed">{dataNotice}</p>
   </details>;
 }
 
@@ -747,7 +790,6 @@ export function R2GuidedReview({ documentVersion, guidedManifestSha256, reviewMa
   const myReview = <div id="r2-guided-my-review" className="mx-auto max-w-3xl space-y-6 px-4 py-8 pb-28 sm:px-8 lg:pb-8">
     <h2 className="text-2xl font-semibold">My Review</h2>
     <p className="text-sm">Check your saved responses and any unsaved edits before finishing. Questions and comments are optional; an empty review can also be finished explicitly.</p>
-    <FeedbackUseDisclosure />
     <p className="text-sm font-medium">{reviewedCount} of 6 focus areas marked reviewed on this page. Saved entries and final completion remain separate.</p>
     <ol aria-label="Focus area checklist" className="space-y-5">{GUIDED_R2_FOCUS_AREAS.map((item, index) => {
       const comments = item.sectionAnchors.filter(commentHasText);
@@ -779,12 +821,15 @@ export function R2GuidedReview({ documentVersion, guidedManifestSha256, reviewMa
     <section className="border-t border-[var(--db-border)] pt-4"><h3 className="font-semibold">Whole-paper comments</h3><p className="mt-2 whitespace-pre-wrap text-sm">{draftValue('whole-paper-comment', 'whole-paper').text.trim() || 'No whole-paper comment'}</p>{dirty[targetKey('whole-paper-comment', 'whole-paper')] ? <p className="mt-1 text-xs">Unsaved - return to whole-paper comments to save</p> : null}<button type="button" onClick={selectWholePaper} className="mt-2 min-h-[44px] text-sm font-medium text-[var(--db-accent-strong)] underline underline-offset-2">Edit whole-paper comment</button></section>
     {Object.values(dirty).some(Boolean) ? <p role="alert" className="text-sm">Save your changes before finishing: choose Save all and finish, or return to the relevant area or comment to save.</p> : null}
     {state?.mode === 'writable' ? saveAllControls(true) : null}
-    <button type="button" className={actionClass} disabled={state?.mode !== 'writable' || busy || Object.values(dirty).some(Boolean)} onClick={() => void complete()}>Finish review</button>
+    <div data-testid="r2-finish-review" className="flex flex-wrap items-start gap-x-4 gap-y-2">
+      <button type="button" className={actionClass} disabled={state?.mode !== 'writable' || busy || Object.values(dirty).some(Boolean)} onClick={() => void complete()}>Finish review</button>
+      <FeedbackPrivacyDisclosure />
+    </div>
     {state?.completion ? <p className="text-sm">Last finished {state.completion.submitted_at}.</p> : null}
   </div>;
 
   return <div className="min-h-screen bg-[var(--db-surface)] text-[var(--db-text-primary)]">
-    <header className="border-b border-[var(--db-border)] px-4 py-5 sm:px-6"><div><p className="text-xs font-semibold uppercase tracking-wide text-[var(--db-text-secondary)]">Matrix Options Paper</p><h1 className="mt-1 text-2xl font-semibold">Phase 2 review draft</h1><p className="mt-1 text-sm">Review the proposed approach and share feedback where you have a view. All questions are optional.</p><FeedbackUseDisclosure /><div className="mt-3 flex flex-wrap items-center gap-4 text-xs"><span className="inline-flex items-center gap-1"><BookOpen className="h-4 w-4" aria-hidden="true" />Exact R2 paper</span>{R2_READER_LINKS.files.map((file) => <a key={file.label} href={file.href} target="_blank" rel="noopener noreferrer" className="underline">{file.label}</a>)}<a href="/matrix-options/paper/v/v0.9.91" className="underline">Scientific deep dive (v0.9.91)</a></div></div></header>
+    <header className="border-b border-[var(--db-border)] px-4 py-5 sm:px-6"><div><p className="text-xs font-semibold uppercase tracking-wide text-[var(--db-text-secondary)]">Matrix Options Paper</p><h1 className="mt-1 text-2xl font-semibold">Phase 2 review draft</h1><p className="mt-1 text-sm">Review the proposed approach and share feedback where you have a view. All questions are optional.</p><div className="mt-2 flex flex-wrap items-center gap-x-5 text-xs"><DownloadPaperDisclosure /><a href="/matrix-options/paper/v/v0.9.91" className="inline-flex min-h-[44px] items-center rounded underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-[var(--db-focus-ring)]">Scientific deep dive (v0.9.91)</a></div></div></header>
     <div data-testid="r2-workspace-toolbar" className="hidden items-center justify-end gap-2 border-b border-[var(--db-border)] px-4 py-1 lg:flex">
       {panelPreferences.left !== undefined || panelPreferences.right !== undefined ? <button type="button" onClick={() => persistPanelPreferences({})} aria-label="Reset panel widths" className="inline-flex min-h-[44px] items-center gap-1 rounded px-2 text-sm focus-visible:outline-2 focus-visible:outline-[var(--db-focus-ring)]"><RotateCcw aria-hidden="true" className="h-4 w-4" />Reset panel widths</button> : null}
       <PaperRailToggle label="Navigation" testId="r2-navigation-toggle" open={navigationOpen} controls="r2-navigation-rail" buttonRef={navigationToggleRef} onClick={() => togglePanel('left', navigationOpen)} icon={navigationOpen ? <PanelLeftClose aria-hidden="true" className="h-4 w-4" /> : <PanelLeftOpen aria-hidden="true" className="h-4 w-4" />} />
