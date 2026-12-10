@@ -24,7 +24,9 @@ unilaterally here.
 **Baseline verification date:** 2026-08-28. Section 3.5 records its dated v0.9.91 history;
 section 3.6 carries its own dates (2026-11-20 scope and ledger facts; 2026-11-22 merge, deployment,
 activation and smoke record) and is not a claim that the earlier baseline sections were reverified
-then.
+then. Section 1.6, the re-derived migration figure and forward-consequence paragraph in section
+1.4, and item 5 of sections 7.1 and 8.2 carry their own 2026-12-09 date (S8 admin-only staging
+branch) and likewise do not reverify the baseline.
 **Supersedes for CURRENT status:** the dated Matrix Options status snapshots listed in section 6.
 
 ---
@@ -185,9 +187,12 @@ Two independent reasons, and it is important not to confuse them:
 
 ### 1.4 Repository-versus-database drift (IMPORTANT, unresolved)
 
-The Option C tables and RPCs are LIVE in the database but have NO committed migration in the
-repository. Zero of the 48 files under `supabase/migrations/` reference `site_aggregate`. The
-schema exists in the repo only as draft SQL at
+The Option C tables and RPCs are LIVE in the database but have NO committed migration that creates
+them. Re-derived 2026-12-09 on the S8 admin-staging branch: 1 of the 51 files under
+`supabase/migrations/` references `site_aggregate`, and it is the UNAPPLIED S8 release-control
+draft (section 1.6), whose only such references are a guard trigger on, and an existence check
+against, the live `site_aggregate_publications` table; it creates no Option C schema. The schema
+exists in the repo only as draft SQL at
 `docs/design/matrix-map/OPTION_C_PHASE2_SITE_AGGREGATE_PUBLICATIONS_DRAFT_2026_07_24.sql`.
 
 Consequence: a fresh environment provisioned from `supabase/migrations/` alone would NOT have the
@@ -196,6 +201,12 @@ real drift between deployed state and version-controlled state. Reconciling it i
 (section 8.2, item 1) because writing a migration file that claims to create already-existing objects
 has its own migration-history implications, and `supabase/migrations/` is append-only and
 protected.
+
+The drift now has a forward consequence as well (2026-12-09): the S8 draft presupposes that
+live-only table, so it could not be applied to an environment provisioned from
+`supabase/migrations/` alone. Its local replica tests run against a live-shape bootstrap
+(`scripts/matrix-map/s8/replica/bootstrap_live_shape.sql`) whose objects are transcribed from live
+state, which covers this table among the others the migration touches.
 
 ### 1.5 R20/R20-C1 controller workstream -- FROZEN, NOT A PRODUCTION PREREQUISITE
 
@@ -211,6 +222,65 @@ is authorized.
   the attended application path.
 
 Historical R16-R20 artifacts remain evidence for their own bounded runs, not production authority.
+
+### 1.6 S8 admin-only staging release control -- COMMITTED DRAFT, NOT APPLIED (2026-12-09)
+
+Branch `feat/s8-admin-staging-20261208` prepares, but does NOT perform, admin-only staging of the
+Aquatic S8 cohort inside the EXISTING Database surfaces (the Matrix Options Interactive Map tab and
+the standalone map). It adds no new page, view or mode.
+
+What the branch contains:
+
+- An append-only, UNAPPLIED draft migration,
+  `supabase/migrations/20261208120000_matrix_map_s8_release_control.sql`. It adds permanent
+  release control for designated DRAs (release-control reference, consumer-hold marker, statistics
+  mode, caveat), nullable source keys and provenance columns, a release-registration table bound to
+  a content hash, and a guarded replacement of `flip_dra_public`: a release-controlled DRA
+  publishes only for its registered publisher, against an open registration that matches the
+  current content hash, under a per-DRA advisory lock. Triggers block private grants, site
+  aggregates and hard deletes on release-controlled DRAs, guard content writes to their samples,
+  events and measurements (serialized with substance writes), freeze their metadata, freeze
+  deletion fields while they are public, and void open registrations on soft delete or on hold
+  re-arm. It adds an explicit `unlocated` sample state: `samples.geometry`, `bnrrm_station_id` and
+  `coordinate_quality_tier` become nullable TABLE-WIDE, guarded by coordinate-state consistency and
+  station-identity CHECKs. It also adds release-aware read RPCs (including
+  `fetch_unlocated_samples`) and replaces `fetch_samples_with_hidden_summary` so that members'
+  hidden sample and DRA counts and hidden DRA ids exclude release-controlled DRAs, and the member
+  `data_snapshot_version` ignores samples of release-controlled DRAs that are not public; for every
+  caller, `data_snapshot_version` also gains an `|rc:` release-control digest suffix. Apart from
+  that table-wide nullability and that suffix, ordinary DRAs keep their existing behaviour.
+- A dry-run-default planner and loader under `scripts/matrix-map/s8/`, with synthetic-fixture unit
+  tests and Docker replica suites. No held data, source payload or credential is in the repository.
+- Frontend changes within the existing surfaces (no new page, route, view or mode), with supporting
+  hooks, a store and a notice component: release-snapshot handling in the measurement table,
+  statistics inputs and selection export route, an unlocated-sample list, a selection-size cap,
+  and a user-switch guard (auth sync epoch) so a page served for one user is never rendered for
+  another.
+
+What has NOT happened: the migration has not been applied to any Supabase environment; no S8 row
+has been loaded; no catalog entry, grant, publication or hold change has been made; there has been
+no provider write.
+
+Review record for the committed bytes: Opus Leg 1a GREEN, codex `gpt-5.6-luna` with no findings,
+and the final codex `gpt-5.6-sol` xhigh round GREEN (no verified P0/P1/P2).
+
+Remaining gates, each separately OWNER-GATED and none pre-authorized by merging the branch:
+
+1. Applying the migration under the Supabase write gate (exact bytes, codex GREEN on them,
+   explicit owner approval). MCP `apply_migration` is not authorized for it.
+2. Any S8 load, which also needs the Aquatic deliverables: a released, hash-pinned typed export,
+   station-identity and overlap adjudication, document provenance, bound semantics, a catalog
+   mapping, statistics and release dispositions, load permission, and an issued release-control
+   reference for the cohort.
+3. Registering a member release: an owner-approved write that binds the cohort's content hash and
+   publisher and records its statistics mode.
+4. Publication, by the owner in-app only.
+
+Known low-severity residuals accepted for staging (P3, not defects blocking the branch): a
+registration written concurrently with a soft delete can survive it; a hold re-arm under
+REPEATABLE READ or SERIALIZABLE isolation can miss a racing registration; a re-arm can deadlock
+against publication, which fails closed; a sign-out that stalls also delays a refresh started
+during it.
 
 ---
 
@@ -787,6 +857,9 @@ Grouped as requested. Items marked OWNER-GATED are decisions, not tasks this lan
    gate. Candidate creation, lifecycle Refresh Candidate, publish, and unpublish remain distinct
    actions and must not be combined or pre-authorized.
 4. R20/R20-C1 is frozen and is not a production prerequisite or a future live gate (section 1.5).
+5. S8 release control (section 1.6, dated 2026-12-09): applying the draft migration, any S8 load,
+   registering a member release, and any publication are separate OWNER-GATED steps. Merging the
+   branch authorizes none of them.
 
 ### 7.2 Catalog
 
@@ -939,6 +1012,9 @@ are re-confirmed. Provenance is stated per item.
 4. **Whether the historical TOP50 "inhalation parked" Tier 7 ranking should be formally retired**
    in the THREE dated files that actually carry it (named and verified in section 6), or left as a
    historical record. The later TOP50 documents do not carry it and are not affected.
+5. **S8 release control (dated 2026-12-09).** Applying the draft migration, any S8 load,
+   registering a member release, and publication are separate owner gates; see sections 1.6 and
+   7.1 item 5.
 
 ---
 
