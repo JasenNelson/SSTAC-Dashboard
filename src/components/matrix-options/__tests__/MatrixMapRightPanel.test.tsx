@@ -532,6 +532,41 @@ describe('MatrixMapRightPanel', () => {
     expect(useMatrixMapSelectionStore.getState().selectedSampleIds).toEqual(['sample-a']);
   });
 
+  it('row click on an unlocated row highlights it but does not request a map pan', async () => {
+    rpcMock.mockResolvedValue({
+      data: [{ ...measurementRows()[0], coordinate_quality_tier: null }],
+      error: null,
+    });
+    useMatrixMapSelectionStore.setState({
+      selectedSampleIds: ['sample-a'],
+      selectedSampleId: null,
+    });
+
+    renderPanel();
+    await screen.findByText('Copper');
+    fireEvent.click(screen.getByRole('button', { name: /Map & Data Filters/i }));
+
+    await act(async () => {
+      fireEvent.click(screen.getByText('STA-1'));
+    });
+    expect(useMatrixMapSelectionStore.getState().panRequestedSampleId).toBeNull();
+    expect(useMatrixMapSelectionStore.getState().panRequestSeq).toBe(0);
+    expect(useMatrixMapSelectionStore.getState().selectedSampleIds).toEqual(['sample-a']);
+  });
+
+  it('clears rendered measurement rows when the selection becomes empty', async () => {
+    rpcMock.mockResolvedValue({ data: [measurementRows()[0]], error: null });
+    useMatrixMapSelectionStore.setState({ selectedSampleIds: ['sample-a'], selectedSampleId: null });
+
+    renderPanel();
+    await screen.findByText('Copper');
+    act(() => {
+      useMatrixMapSelectionStore.getState().clearSampleSelection();
+    });
+    await waitFor(() => expect(screen.queryByText('Copper')).not.toBeInTheDocument());
+    expect(screen.getByTestId('matrix-map-right-panel-empty')).toBeInTheDocument();
+  });
+
   // DELIBERATELY NO print-reset test here. An earlier revision of this branch added
   // `print:max-h-none print:overflow-visible` to the measurement-table scroll container and
   // guarded it with a test asserting those classes on the rendered element. The test was

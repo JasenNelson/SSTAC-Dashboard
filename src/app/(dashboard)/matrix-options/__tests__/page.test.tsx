@@ -44,6 +44,7 @@ vi.mock('@/components/MatrixDashboard', () => ({
     paperRelease,
     initialViewId,
     paperWorkspaceEnabled,
+    servedUserId,
   }: {
     paperRelease: {
       content: string;
@@ -54,6 +55,7 @@ vi.mock('@/components/MatrixDashboard', () => ({
     };
     initialViewId: string;
     paperWorkspaceEnabled: boolean;
+    servedUserId?: string | null;
   }) => (
     <div
       data-testid="matrix-dashboard-mock"
@@ -63,6 +65,7 @@ vi.mock('@/components/MatrixDashboard', () => ({
       data-persistence-state={paperRelease.persistenceState}
       data-initial-view={initialViewId}
       data-workspace-enabled={String(paperWorkspaceEnabled)}
+      data-served-user-id={servedUserId === null ? 'null' : String(servedUserId)}
     >
       {paperRelease.content}
     </div>
@@ -106,6 +109,24 @@ describe('Matrix Options main page revised-paper integration', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+  });
+
+  it('passes the served user id (cross-user guard owner, Leg 1a M11 F1): signed-in id, else null', async () => {
+    createServerClientMock.mockReturnValue({
+      auth: { getUser: vi.fn().mockResolvedValue({ data: { user: { id: 'user-a' } }, error: null }) },
+    });
+    fetchSamplesMock.mockResolvedValue({
+      initialMapData: { visible_samples: [], hidden_sample_count: 0, hidden_dra_count: 0, hidden_dra_ids: [], data_snapshot_version: 'x' },
+      fetchErrorMessage: 'synthetic failure (skips aggregates)',
+    });
+    const signedIn = render(await MatrixOptionsPage({ searchParams: Promise.resolve({ view: 'The Guide' }) }));
+    expect(screen.getByTestId('matrix-dashboard-mock')).toHaveAttribute('data-served-user-id', 'user-a');
+    signedIn.unmount();
+    createServerClientMock.mockReturnValue({
+      auth: { getUser: vi.fn().mockResolvedValue({ data: { user: null }, error: null }) },
+    });
+    render(await MatrixOptionsPage({ searchParams: Promise.resolve({ view: 'The Guide' }) }));
+    expect(screen.getByTestId('matrix-dashboard-mock')).toHaveAttribute('data-served-user-id', 'null');
   });
 
   it.each([

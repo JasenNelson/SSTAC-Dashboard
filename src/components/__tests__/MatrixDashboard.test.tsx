@@ -82,6 +82,14 @@ vi.mock('leaflet.markercluster/dist/MarkerCluster.Default.css', () => ({}));
 vi.mock('@/lib/admin-utils', () => ({
   checkCurrentUserAdminStatus: vi.fn(() => new Promise<boolean>(() => {})),
 }));
+// Signed-in user id as the dashboard sees it. Default null = the behaviour outside an AuthProvider,
+// which every other test in this file relies on; the user-switch test below drives it.
+let mockAuthUserId: string | null = null;
+vi.mock('@/contexts/AuthContext', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/contexts/AuthContext')>()),
+  useOptionalAuthUserId: () => mockAuthUserId,
+  useOptionalAuthIdentity: () => ({ userId: mockAuthUserId, signedOut: false }),
+}));
 
 import MatrixDashboard from '../MatrixDashboard';
 
@@ -152,6 +160,46 @@ function selectSubstance(key: string) {
   fireEvent.click(screen.getByTestId('substance-combobox-input'));
   fireEvent.click(screen.getByTestId(`substance-option-${key}`));
 }
+
+describe('MatrixDashboard -- cross-user isolation (luna M10 P1)', () => {
+  it('a different signed-in user never sees the previous user page: nothing rendered, page reloads', () => {
+    const original = window.location;
+    const reload = vi.fn();
+    Object.defineProperty(window, 'location', { configurable: true, value: { ...original, reload } });
+    try {
+      window.sessionStorage.clear(); // loop breaker state from an earlier switch test
+      mockAuthUserId = 'user-a';
+      const { rerender } = render(<MatrixDashboard {...DEFAULT_PROPS} servedUserId="user-a" />);
+      expect(screen.queryByTestId('matrix-dashboard-user-switched')).not.toBeInTheDocument();
+      expect(screen.getAllByRole('tabpanel').length).toBeGreaterThan(0);
+      mockAuthUserId = 'user-b';
+      rerender(<MatrixDashboard {...DEFAULT_PROPS} servedUserId="user-a" />);
+      expect(screen.getByTestId('matrix-dashboard-user-switched')).toBeInTheDocument();
+      expect(screen.queryAllByRole('tabpanel')).toHaveLength(0);
+      expect(reload).toHaveBeenCalledTimes(1);
+    } finally {
+      mockAuthUserId = null;
+      Object.defineProperty(window, 'location', { configurable: true, value: original });
+    }
+  });
+
+  it("a page served for A that mounts while B is signed in (Back restore) never renders A's page (Leg 1a M11 F1)", () => {
+    const original = window.location;
+    const reload = vi.fn();
+    Object.defineProperty(window, 'location', { configurable: true, value: { ...original, reload } });
+    try {
+      window.sessionStorage.clear(); // loop breaker state from an earlier switch test
+      mockAuthUserId = 'user-b';
+      render(<MatrixDashboard {...DEFAULT_PROPS} servedUserId="user-a" />);
+      expect(screen.getByTestId('matrix-dashboard-user-switched')).toBeInTheDocument();
+      expect(screen.queryAllByRole('tabpanel')).toHaveLength(0);
+      expect(reload).toHaveBeenCalledTimes(1);
+    } finally {
+      mockAuthUserId = null;
+      Object.defineProperty(window, 'location', { configurable: true, value: original });
+    }
+  });
+});
 
 describe('MatrixDashboard -- primary tabpanel focus contract (APG)', () => {
   it('keeps the primary tabpanel out of the tab order now that the Vision tab has focusable content', () => {

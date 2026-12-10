@@ -14,6 +14,7 @@ import type { MatrixMapMeasurementRow } from '@/stores/matrix-map/measurementSto
 import type { MatrixMapFilterState } from '@/stores/matrix-map/filterStore';
 import { bootstrapUcls } from '@/lib/matrix-map/bootstrap';
 import type { BootstrapResults } from '@/lib/matrix-map/bootstrap';
+import { S3_EXCLUSION_REASON } from '@/lib/matrix-map/s8-release';
 
 // ---------------------------------------------------------------------------
 // Props
@@ -27,6 +28,8 @@ export interface MatrixMapSelectionStatsProps {
   // ready: false when the measurement store has not yet been populated for the
   // current selection (prevents a flash of empty-bucket UI before the RPC returns).
   ready: boolean;
+  // S8 release control: DRA ids excluded from statistics (statistics mode S3).
+  excludedDraIds?: ReadonlySet<string>;
 }
 
 // ---------------------------------------------------------------------------
@@ -39,6 +42,7 @@ export function MatrixMapSelectionStats({
   isLoading,
   errorMessage,
   ready,
+  excludedDraIds,
 }: MatrixMapSelectionStatsProps) {
   const [selectedMethod, setSelectedMethod] = useState<string>('recommended');
   const [censoredMethod, setCensoredMethod] = useState<'KM' | 'ROS' | 'DL2'>('KM');
@@ -48,8 +52,8 @@ export function MatrixMapSelectionStats({
 
   const result = useMemo(() => {
     if (!ready || isLoading) return null;
-    return computeSelectionStats({ rows, filterState, censoredMethod });
-  }, [rows, filterState, isLoading, ready, censoredMethod]);
+    return computeSelectionStats({ rows, filterState, censoredMethod, excludedDraIds });
+  }, [rows, filterState, isLoading, ready, censoredMethod, excludedDraIds]);
 
 
   // Effect to run bootstrap calculation asynchronously if the active method is a bootstrap method
@@ -178,9 +182,28 @@ export function MatrixMapSelectionStats({
     );
   }
 
+  const exclusionNotice = result.excludedRows > 0 ? (
+    <div
+      data-testid="matrix-map-stats-s3-exclusion"
+      className="rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-3"
+    >
+      <p className="text-xs text-amber-900 dark:text-amber-100 leading-relaxed">
+        Displayed rows: {result.filteredRows}. Eligible rows: {result.eligibleRows}. Excluded rows: {result.excludedRows}.
+        {' '}
+        {S3_EXCLUSION_REASON}
+      </p>
+    </div>
+  ) : null;
+
+  // Every displayed row is excluded: nothing to compute, disclose why.
+  if (result.eligibleRows === 0) {
+    return <div className="space-y-3">{exclusionNotice}</div>;
+  }
+
   // Render stats with dropdown
   return (
     <div className="space-y-3">
+      {exclusionNotice}
       {/* Dropdown selectors */}
       <div className="grid grid-cols-2 gap-3 p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900/30">
         <div className="flex flex-col gap-1.5">

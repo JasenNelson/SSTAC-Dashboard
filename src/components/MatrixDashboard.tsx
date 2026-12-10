@@ -76,6 +76,13 @@ import DefaultPolicyCandidatesAction, {
 import { MatrixMapLeftPanel } from './matrix-options/MatrixMapLeftPanel';
 import { MatrixMapRightPanel } from './matrix-options/MatrixMapRightPanel';
 import { MatrixMapMobileFallback } from './matrix-options/MatrixMapMobileFallback';
+import { useOptionalAuthIdentity, useOptionalAuthUserId } from '@/contexts/AuthContext';
+import { useS8ReleaseData } from './matrix-options/useS8ReleaseData';
+import { useUserSwitchGuard } from './matrix-options/useUserSwitchGuard';
+import { UserSwitchedNotice } from './matrix-options/UserSwitchedNotice';
+import { useMatrixMapReleaseControlStore } from '@/stores/matrix-map/releaseControlStore';
+import type { S8RpcClient } from '@/lib/matrix-map/s8-release';
+import { createClient as createS8SupabaseClient } from '@/lib/supabase/client';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import {
   MATRIX_MAP_LEFT_PANEL_DEFAULT_WIDTH,
@@ -258,6 +265,12 @@ interface MatrixDashboardProps {
   /** Option C aggregate markers. Separate from sample rows and sample export. */
   siteAggregateData?: MatrixSiteAggregateData;
   siteAggregateFetchErrorMessage?: string | null;
+  /**
+   * Authenticated user id the server rendered this page's data for (null = served anonymously).
+   * The cross-user guard compares the signed-in user against it, never against the first id the
+   * client happens to see (a cached page restored for another user must not render).
+   */
+  servedUserId?: string | null;
 }
 
 // Audit #16: the tabs whose markdown document has its leading `# ` demoted to `##` by
@@ -274,6 +287,7 @@ export default function MatrixDashboard({
   fetchErrorMessage = null,
   siteAggregateData = EMPTY_MATRIX_SITE_AGGREGATE_DATA,
   siteAggregateFetchErrorMessage = null,
+  servedUserId = null,
 }: MatrixDashboardProps) {
   const router = useRouter();
   // bbox-lane Stage 2 (codex P1): MatrixMap refetches per-viewport, so a user can
@@ -285,11 +299,18 @@ export default function MatrixDashboard({
   const [knownSamples, setKnownSamples] = useState<MatrixSample[]>(
     initialMapData.visible_samples,
   );
+  // S8: newest samples-RPC snapshot version seen (server payload or viewport refetch); the release
+  // control state reloads when it moves, so a cohort loaded mid-session is never shown as ordinary.
+  const [latestSnapshotVersion, setLatestSnapshotVersion] = useState<string | null>(
+    initialMapData.data_snapshot_version ?? null,
+  );
   // Re-seed on a genuine server refresh (router.refresh delivers a new prop).
   useEffect(() => {
     setKnownSamples(initialMapData.visible_samples);
+    setLatestSnapshotVersion(initialMapData.data_snapshot_version ?? null);
   }, [initialMapData]);
   const handleViewportData = useCallback((data: MatrixMapData) => {
+    if (data.data_snapshot_version) setLatestSnapshotVersion(data.data_snapshot_version);
     setKnownSamples((prev) => {
       const byId = new Map(prev.map((s) => [s.id, s]));
       for (const s of data.visible_samples) byId.set(s.id, s);
@@ -529,11 +550,25 @@ export default function MatrixDashboard({
   const isEvidenceLibraryMode = activeTopTab === 'References & Values';
   const isSsdWorkbenchMode = activeTopTab === 'SSD Workbench';
   const isMapMode = activeTopTab === 'Interactive Map';
+  // S8 admin staging: unlocated samples + release-controlled DRAs, fetched once when the tab shows.
+  const authUserId = useOptionalAuthUserId();
+  // Cross-user isolation (luna M10 P1): a different signed-in user never sees this page's data.
+  const authIdentity = useOptionalAuthIdentity();
+  const userSwitched = useUserSwitchGuard(servedUserId, authIdentity);
+  const unlocatedSamples = useS8ReleaseData(isMapMode, latestSnapshotVersion);
   const isCalculatorMode = activeTopTab === 'Calculator';
   const hideSidebarOnPrint = isToolMode;
   const handleRefreshMapData = useCallback(() => {
+    // S8: also force a fresh load of unlocated samples + release-control state.
+    try {
+      void useMatrixMapReleaseControlStore
+        .getState()
+        .refresh(createS8SupabaseClient() as unknown as S8RpcClient, authUserId);
+    } catch {
+      console.debug('S8 release data refresh unavailable (no client)');
+    }
     router.refresh();
-  }, [router]);
+  }, [router, authUserId]);
   const handleOpenEvidenceLibrary = useCallback(
     (request: EvidenceLibraryFilterRequest, receipt?: CalculatorReceipt) => {
       setEvidenceLibraryFilters(createEvidenceLibraryFilters(request));
@@ -1433,6 +1468,7 @@ export default function MatrixDashboard({
                 <MatrixMapLeftPanel
                   initialMapData={initialMapData}
                   selectableSamples={knownSamples}
+                  unlocatedSamples={unlocatedSamples}
                 />
               </div>
 
@@ -1471,6 +1507,7 @@ export default function MatrixDashboard({
                   fetchErrorMessage={fetchErrorMessage}
                   siteAggregateData={siteAggregateData}
                   siteAggregateFetchErrorMessage={siteAggregateFetchErrorMessage}
+                  servedUserId={servedUserId}
                   onMapDataChange={handleViewportData}
                 />
               </div>
@@ -1568,6 +1605,10 @@ export default function MatrixDashboard({
         );
     }
   };
+
+  if (userSwitched) {
+    return <UserSwitchedNotice testId="matrix-dashboard-user-switched" />;
+  }
 
   return (
     <div className="flex flex-col flex-1 w-full h-full bg-slate-100 dark:bg-slate-900 relative print:block print:h-auto print:overflow-visible">

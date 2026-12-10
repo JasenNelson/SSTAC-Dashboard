@@ -30,6 +30,9 @@ import 'leaflet.markercluster/dist/MarkerCluster.css';
 import 'leaflet.markercluster/dist/MarkerCluster.Default.css';
 
 import type { MatrixMapData, MatrixSiteAggregateData } from './types';
+import { useOptionalAuthIdentity } from '@/contexts/AuthContext';
+import { useUserSwitchGuard } from '@/components/matrix-options/useUserSwitchGuard';
+import { UserSwitchedNotice } from '@/components/matrix-options/UserSwitchedNotice';
 
 const MatrixMap = dynamic(
   () => import('./MatrixMap').then((mod) => mod.MatrixMap),
@@ -71,6 +74,8 @@ export interface MatrixMapLoaderProps {
    * sample union (selection resolution must survive viewport changes).
    */
   onMapDataChange?: (data: MatrixMapData) => void;
+  /** Authenticated user id the server rendered initialMapData for (null = served anonymously). */
+  servedUserId?: string | null;
 }
 
 export default function MatrixMapLoader({
@@ -79,7 +84,14 @@ export default function MatrixMapLoader({
   onMapDataChange,
   siteAggregateData,
   siteAggregateFetchErrorMessage,
+  servedUserId = null,
 }: MatrixMapLoaderProps) {
+  // Cross-user isolation (luna M10 P1): the map data was loaded for the user who opened the page.
+  // On an in-place user change render none of it (standalone /matrix-map and the Database tab).
+  const userSwitched = useUserSwitchGuard(servedUserId, useOptionalAuthIdentity());
+  if (userSwitched) {
+    return <UserSwitchedNotice testId="matrix-map-user-switched" />;
+  }
   return (
     <MatrixMap
       initialMapData={initialMapData}
