@@ -67,7 +67,11 @@ describe('POST /api/matrix-map/export', () => {
 
   it('server-refetches measurements and writes export/service audit rows', async () => {
     const roleQuery = chain({ data: { role: 'matrix_admin' }, error: null });
-    const rpc = vi.fn(async () => ({
+    // S8: the combined rows+release RPC is absent in this pre-S8 fixture, so the legacy measurements
+    // read runs (the S8 eligibility columns are not asserted here; see route.s8.test.ts).
+    const rpc = vi.fn(async (name?: string) => name === 'fetch_measurements_with_release_state'
+      ? { data: null, error: { code: 'PGRST202', message: 'Could not find the function' } }
+      : ({
       data: [
         {
           sample_id: SAMPLE_ID,
@@ -174,7 +178,11 @@ describe('POST /api/matrix-map/export', () => {
 
   it('excludes undated rows under an active date filter and emits the date_precision column', async () => {
     const roleQuery = chain({ data: { role: 'matrix_admin' }, error: null });
-    const rpc = vi.fn(async () => ({
+    // S8: the combined rows+release RPC is absent in this pre-S8 fixture, so the legacy measurements
+    // read runs (the S8 eligibility columns are not asserted here; see route.s8.test.ts).
+    const rpc = vi.fn(async (name?: string) => name === 'fetch_measurements_with_release_state'
+      ? { data: null, error: { code: 'PGRST202', message: 'Could not find the function' } }
+      : ({
       data: [
         {
           sample_id: SAMPLE_ID,

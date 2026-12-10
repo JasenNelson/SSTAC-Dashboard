@@ -25,11 +25,67 @@ import type {
   Classification,
   CoordinateQualityTier,
   MatrixMapData,
+  ReleaseControlledDra,
 } from '@/app/(dashboard)/matrix-map/types';
 import { filterMeasurementRows as filterMeasurementRowsLib } from '@/lib/matrix-map/filter-measurements';
 import { COORD_TIER_LABEL } from '@/lib/matrix-map/coordinate-provenance';
+import {
+  buildReleaseControlMap,
+  isRpcMissingError,
+  parseReleaseControlledDras,
+  releaseNotesFor,
+  type RowsReleaseState,
+} from '@/lib/matrix-map/s8-release';
+import { useMatrixMapReleaseControlStore } from '@/stores/matrix-map/releaseControlStore';
 
 const PAGE_SIZE = 100;
+const EMPTY_RELEASE_MAP: Record<string, ReleaseControlledDra> = {};
+const PENDING_ROWS_RELEASE: RowsReleaseState = { status: 'pending' };
+
+type MatrixMapRpcClient = { schema: (name: string) => { rpc: (fn: string, args?: Record<string, unknown>) => PromiseLike<{ data: unknown; error: unknown }> } };
+
+/**
+ * S8: reads measurement rows together with their release classification.
+ * - Release store not settled yet (idle/loading): the existing RPC; rows are 'pending' (statistics
+ *   withheld, table says "Checking release state"); they are refetched when the store settles.
+ * - Otherwise: fetch_measurements_with_release_state returns the rows AND the caller-visible release
+ *   map from ONE database snapshot, so a concurrent publication, unpublication, soft delete or
+ *   restore can never mislabel them. It is tried even when the store says the S8 RPCs are absent
+ *   ('missing'), so a partially exposed schema can never pass controlled rows off as baseline
+ *   (luna M8 P2-2). If it is missing too and the store says 'missing', the deployment is pre-S8 and
+ *   the rows are 'baseline'; if it is missing while release control exists (a half-applied
+ *   deployment) the existing RPC is used and the rows are 'unknown' (fail closed).
+ */
+async function fetchRowsWithRelease(
+  client: MatrixMapRpcClient,
+  sampleIds: string[],
+): Promise<{ data: unknown; error: unknown; rowsRelease: RowsReleaseState }> {
+  const legacy = async (rowsRelease: RowsReleaseState) => {
+    const { data, error } = await client
+      .schema('matrix_map')
+      .rpc('fetch_measurements_for_samples', { p_sample_ids: sampleIds });
+    return { data, error, rowsRelease };
+  };
+  const storeStatus = useMatrixMapReleaseControlStore.getState().status;
+  if (storeStatus === 'idle' || storeStatus === 'loading') return legacy({ status: 'pending' });
+  const { data, error } = await client
+    .schema('matrix_map')
+    .rpc('fetch_measurements_with_release_state', { p_sample_ids: sampleIds });
+  if (error) {
+    if (isRpcMissingError(error as Parameters<typeof isRpcMissingError>[0])) {
+      return legacy({ status: storeStatus === 'missing' ? 'baseline' : 'unknown' });
+    }
+    return { data: null, error, rowsRelease: { status: 'unknown' } };
+  }
+  const payload = data !== null && typeof data === 'object' && !Array.isArray(data)
+    ? (data as { rows?: unknown; release_controlled_dras?: unknown })
+    : null;
+  const dras = payload ? parseReleaseControlledDras(payload.release_controlled_dras) : null;
+  if (!payload || !Array.isArray(payload.rows) || dras === null) {
+    return { data: null, error: new Error('unreadable measurements payload'), rowsRelease: { status: 'unknown' } };
+  }
+  return { data: payload.rows, error: null, rowsRelease: { status: 'ok', byDraId: buildReleaseControlMap(dras) } };
+}
 const TABLE_HEADERS = [
   'Sample',
   'Date',
@@ -41,6 +97,7 @@ const TABLE_HEADERS = [
   'Censoring',
   'Coord Quality',
   'Source DRA',
+  'Release notes',
 ] as const;
 
 interface MatrixMapRightPanelProps {
@@ -97,6 +154,9 @@ export function MatrixMapRightPanel({
     [selectedIdKey],
   );
   const filterKey = createFilterKey(filterState);
+  // S8: refetch whenever a release-control load settles, so rows of a DRA that was soft-deleted or
+  // unpublished meanwhile disappear instead of lingering with a stale (ordinary) release label.
+  const releaseSettledSeq = useMatrixMapReleaseControlStore((s) => s.settledSeq);
 
   useEffect(() => {
     let cancelled = false;
@@ -116,11 +176,8 @@ export function MatrixMapRightPanel({
       setMeasurementLoading(selectedIdKey);
       try {
         const supabase = createClient();
-        const { data, error } = await supabase
-          .schema('matrix_map')
-          .rpc('fetch_measurements_for_samples', {
-            p_sample_ids: selectedIdsForFetch,
-          });
+        const fetched = await fetchRowsWithRelease(supabase, selectedIdsForFetch);
+        const { data, error } = fetched;
 
         if (cancelled) return;
         if (error) {
@@ -131,7 +188,7 @@ export function MatrixMapRightPanel({
         } else {
           const nextRows = normalizeMeasurementRows(data);
           setRows(nextRows);
-          setMeasurementRows(selectedIdKey, nextRows);
+          setMeasurementRows(selectedIdKey, nextRows, fetched.rowsRelease);
         }
       } catch {
         if (cancelled) return;
@@ -151,6 +208,7 @@ export function MatrixMapRightPanel({
     };
   }, [
     clearMeasurements,
+    releaseSettledSeq,
     selectedIdKey,
     selectedIdsForFetch,
     setMatchingSampleIds,
@@ -374,7 +432,8 @@ export function MatrixMapRightPanel({
                   activeRowKey={activeRowKey}
                   onRowClick={(row) => {
                     setActiveRowKey(getMeasurementRowKey(row));
-                    requestPanToSample(row.sample_id);
+                    // Unlocated rows have no map position: highlight the row only, no pan request.
+                    if (row.coordinate_quality_tier !== null) requestPanToSample(row.sample_id);
                   }}
                 />
                 <Pagination
@@ -792,6 +851,19 @@ function MeasurementTable({
   activeRowKey: string | null;
   onRowClick: (row: MeasurementRow) => void;
 }) {
+  // S8: rows are classified ONLY by the release state that was read together with them, and never
+  // while the release state is reloading: a newer snapshot may have changed or removed what these
+  // rows show, so they say "Checking release state" until refetched (luna M8 P2-1).
+  const storedRowsRelease = useMatrixMapMeasurementStore((s) => s.rowsRelease ?? PENDING_ROWS_RELEASE);
+  const releaseReloading = useMatrixMapReleaseControlStore((s) => s.status === 'loading');
+  const rowsRelease = releaseReloading ? PENDING_ROWS_RELEASE : storedRowsRelease;
+  // Fail closed (sol final P2): release-controlled rows must never look ordinary. The per-row
+  // release cell is trusted only when the rows came with their release map ('ok') or the
+  // deployment is baseline; otherwise every row says the state is not known.
+  const releaseKnown = rowsRelease.status === 'ok' || rowsRelease.status === 'baseline';
+  const releaseByDra = rowsRelease.status === 'ok' ? rowsRelease.byDraId : EMPTY_RELEASE_MAP;
+  const releaseUnknownLabel =
+    rowsRelease.status === 'unknown' ? 'Release state unknown' : 'Checking release state';
   if (rows.length === 0) {
     return (
       <div className="rounded-lg border border-slate-200 p-4 text-xs text-slate-500 dark:border-slate-700 dark:text-slate-400">
@@ -836,6 +908,8 @@ function MeasurementTable({
           {rows.map((row) => {
             const rowKey = getMeasurementRowKey(row);
             const active = activeRowKey === rowKey;
+            const releaseNotes = releaseNotesFor(row.source_dra_id, releaseByDra);
+            const isReleaseControlled = row.source_dra_id !== null && row.source_dra_id in releaseByDra;
             return (
               <tr
                 key={rowKey}
@@ -877,8 +951,33 @@ function MeasurementTable({
                     'Detected'
                   )}
                 </td>
-                <td className="px-2 py-2 capitalize text-slate-600 dark:text-slate-300">{COORD_TIER_LABEL[row.coordinate_quality_tier]}</td>
-                <td className="px-2 py-2 text-slate-600 dark:text-slate-300">{row.source_dra_title ?? row.source_dra_id ?? ''}</td>
+                <td className="px-2 py-2 capitalize text-slate-600 dark:text-slate-300">
+                  {row.coordinate_quality_tier === null ? 'No location' : COORD_TIER_LABEL[row.coordinate_quality_tier]}
+                </td>
+                <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
+                  {row.source_dra_title ?? row.source_dra_id ?? ''}
+                  {isReleaseControlled && (
+                    <span
+                      data-testid="matrix-map-release-controlled-marker"
+                      title="Release-controlled DRA"
+                      className="ml-1 rounded bg-amber-100 px-1 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-800 dark:bg-amber-900/40 dark:text-amber-200"
+                    >
+                      Release-controlled
+                    </span>
+                  )}
+                </td>
+                <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
+                  {releaseKnown ? (
+                    releaseNotes
+                  ) : (
+                    <span
+                      data-testid="matrix-map-release-unknown"
+                      className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-800 dark:bg-amber-900/40 dark:text-amber-200"
+                    >
+                      {releaseUnknownLabel}
+                    </span>
+                  )}
+                </td>
               </tr>
             );
           })}
@@ -1013,7 +1112,9 @@ function scalarField(value: unknown) {
   return null;
 }
 
-function coordinateTier(value: unknown): CoordinateQualityTier {
+function coordinateTier(value: unknown): CoordinateQualityTier | null {
+  // null (no verified location) must NOT be coerced to 'low' (which would read "Manual").
+  if (value === null || value === undefined) return null;
   return value === 'high' || value === 'medium' || value === 'low' ? value : 'low';
 }
 

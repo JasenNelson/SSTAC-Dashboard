@@ -22,8 +22,15 @@ import { useMatrixMapIdentifyStore } from '@/stores/matrix-map/identifyStore';
 import { useMatrixMapSelectionStore } from '@/stores/matrix-map/selectionStore';
 import { IdentifiedFeaturesList } from '@/components/bn-rrm/map/IdentifiedFeaturesList';
 import { checkCurrentUserAdminStatus } from '@/lib/admin-utils';
-import type { MatrixMapData, MatrixSample } from '@/app/(dashboard)/matrix-map/types';
+import type {
+  Classification,
+  MatrixMapData,
+  MatrixSample,
+  UnlocatedSample,
+} from '@/app/(dashboard)/matrix-map/types';
 import { MatrixMapStatsShell } from './MatrixMapStatsShell';
+import { useMatrixMapReleaseControlStore } from '@/stores/matrix-map/releaseControlStore';
+import { MAX_EXPORT_SELECTED_SAMPLE_IDS, UNLOCATED_ERROR_MESSAGE } from '@/lib/matrix-map/s8-release';
 
 interface MatrixMapLeftPanelProps {
   initialMapData: MatrixMapData;
@@ -35,9 +42,19 @@ interface MatrixMapLeftPanelProps {
    * selection". Falls back to the initial set when not provided (standalone use).
    */
   selectableSamples?: MatrixSample[];
+  /**
+   * S8 admin staging: samples with no verified location. Never plotted on the map; listed
+   * in a separate "No location" group and selectable through the same id-based selection
+   * store, so measurements / table / filters / stats / CSV work unchanged.
+   */
+  unlocatedSamples?: UnlocatedSample[];
 }
 
-export function MatrixMapLeftPanel({ initialMapData, selectableSamples }: MatrixMapLeftPanelProps) {
+export function MatrixMapLeftPanel({
+  initialMapData,
+  selectableSamples,
+  unlocatedSamples,
+}: MatrixMapLeftPanelProps) {
   const identifiedFeatures = useMatrixMapIdentifyStore((s) => s.identifiedFeatures);
   const primaryFeatureIndex = useMatrixMapIdentifyStore((s) => s.primaryFeatureIndex);
   const setPrimaryFeatureIndex = useMatrixMapIdentifyStore((s) => s.setPrimaryFeatureIndex);
@@ -49,12 +66,23 @@ export function MatrixMapLeftPanel({ initialMapData, selectableSamples }: Matrix
 
   const hasIdentified = identifiedFeatures.length > 0;
   const resolvableSamples = selectableSamples ?? initialMapData.visible_samples;
-  const selectedSamples = resolvableSamples.filter((sample) =>
-    selectedSampleIds.includes(sample.id),
-  );
+  const unlocatedList = unlocatedSamples ?? [];
+  const selectedSamples: Array<{ id: string; classification: Classification }> = [
+    ...resolvableSamples,
+    ...unlocatedList,
+  ].filter((sample) => selectedSampleIds.includes(sample.id));
+  const unlocatedLoadFailed = useMatrixMapReleaseControlStore((s) => s.unlocatedStatus === 'error');
+  const addMultipleSamples = useMatrixMapSelectionStore((s) => s.addMultipleSamples);
+  const toggleSampleSelection = useMatrixMapSelectionStore((s) => s.toggleSampleSelection);
   const composition = countSelectionComposition(selectedSamples);
   const unknownCount = composition.unknown;
   const hasSelection = selectedSamples.length > 0;
+  // Select-all stays within the export route's selection limit (luna M8 P2-3). Ids already selected
+  // count once (de-duplicated union).
+  const allUnlocatedSelected = unlocatedList.every((sample) => selectedSampleIds.includes(sample.id));
+  const selectAllUnlocatedFits =
+    new Set([...selectedSampleIds, ...unlocatedList.map((sample) => sample.id)]).size <=
+    MAX_EXPORT_SELECTED_SAMPLE_IDS;
 
   useEffect(() => {
     let cancelled = false;
@@ -94,13 +122,10 @@ export function MatrixMapLeftPanel({ initialMapData, selectableSamples }: Matrix
             {unknownCount > 0 && (
               <div className="rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-4">
                 <p className="text-xs text-amber-900 dark:text-amber-100 leading-relaxed">
-                  {unknownCount} selected {unknownCount === 1 ? 'station has' : 'stations have'} unclassified status and are EXCLUDED from UTL computation.
+                  {unknownCount} selected {unknownCount === 1 ? 'station has' : 'stations have'} unclassified status.
                   {' '}
-                  <span className="font-semibold underline decoration-dotted">
-                    Override their classification here
-                  </span>
-                  {' '}
-                  to include.
+                  Unclassified stations are included in the statistics unless you exclude them with the
+                  classification filter in the measurement workbench.
                 </p>
               </div>
             )}
@@ -151,12 +176,68 @@ export function MatrixMapLeftPanel({ initialMapData, selectableSamples }: Matrix
             </p>
           </div>
         )}
+        {unlocatedLoadFailed && (
+          <div
+            data-testid="matrix-map-left-panel-no-location-error"
+            role="alert"
+            className="rounded-lg border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/30 p-4 text-xs text-red-900 dark:text-red-100"
+          >
+            <p className="font-semibold uppercase tracking-wider mb-1">No location</p>
+            <p>{UNLOCATED_ERROR_MESSAGE}</p>
+          </div>
+        )}
+        {unlocatedList.length > 0 && (
+          <div
+            data-testid="matrix-map-left-panel-no-location-group"
+            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900/30 p-4"
+          >
+            <p className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+              No location ({unlocatedList.length})
+            </p>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed mb-2">
+              No verified location. Not shown on the map.
+            </p>
+            {selectAllUnlocatedFits ? (
+              <button
+                type="button"
+                onClick={() => addMultipleSamples(unlocatedList.map((sample) => sample.id))}
+                className="mb-2 rounded-md border border-slate-300 dark:border-slate-600 px-2 py-1 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                Select all without location
+              </button>
+            ) : allUnlocatedSelected ? null : (
+              <p
+                data-testid="matrix-map-no-location-select-all-limit"
+                className="mb-2 text-xs text-slate-600 dark:text-slate-300"
+              >
+                Select all is unavailable: the selection would exceed the CSV export limit of {MAX_EXPORT_SELECTED_SAMPLE_IDS} samples. Select samples individually.
+              </p>
+            )}
+            <ul className="max-h-48 space-y-1 overflow-y-auto">
+              {unlocatedList.map((sample) => {
+                const checked = selectedSampleIds.includes(sample.id);
+                return (
+                  <li key={sample.id}>
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-800 dark:text-slate-100">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleSampleSelection(sample.id)}
+                      />
+                      <span>{sample.display_name}</span>
+                    </label>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        )}
       </div>
     </div>
   );
 }
 
-function countSelectionComposition(samples: MatrixSample[]) {
+function countSelectionComposition(samples: Array<{ classification: Classification }>) {
   return samples.reduce(
     (acc, sample) => {
       acc[sample.classification] += 1;

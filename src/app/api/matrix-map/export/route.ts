@@ -5,6 +5,17 @@ import { NextResponse, type NextRequest } from 'next/server';
 
 import { checkCsrf } from '@/lib/engine-v2/csrf';
 import { COORD_TIER_LABEL } from '@/lib/matrix-map/coordinate-provenance';
+import {
+  S3_EXCLUSION_REASON,
+  buildReleaseControlMap,
+  fetchReleaseControlledDras,
+  fetchUnlocatedSamples,
+  MAX_EXPORT_SELECTED_SAMPLE_IDS,
+  isRpcMissingError,
+  parseReleaseControlledDras,
+  snapshotShowsS8,
+} from '@/lib/matrix-map/s8-release';
+import type { ReleaseControlledDra } from '@/app/(dashboard)/matrix-map/types';
 
 export const runtime = 'nodejs';
 
@@ -13,7 +24,7 @@ const EXPORT_TYPES = ['selection', 'measurements'] as const;
 const MEDIUMS = ['all', 'sediment', 'soil', 'water', 'tissue', 'toxicity', 'community'] as const;
 const QA_FLAGS = ['all', 'detected', 'censored'] as const;
 const CLASSIFICATIONS = ['all', 'reference', 'impacted', 'unknown'] as const;
-const MAX_SELECTED_SAMPLE_IDS = 1000;
+const MAX_SELECTED_SAMPLE_IDS = MAX_EXPORT_SELECTED_SAMPLE_IDS;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 type ExportType = (typeof EXPORT_TYPES)[number];
@@ -306,7 +317,27 @@ async function buildSelectionExport(
   }
 
   const selectedIds = new Set(payload.selected_sample_ids);
-  const rows = normalizeSamples(data).filter((sample) => selectedIds.has(sample.id));
+  const locatedRows = normalizeSamples(data).filter((sample) => selectedIds.has(sample.id));
+  // S8: samples with no verified location are not in the samples RPC. Include the requested ones
+  // (degrades silently to none when fetch_unlocated_samples does not exist yet).
+  const locatedIds = new Set(locatedRows.map((sample) => sample.id));
+  // 'error' (not merely missing): keep located rows and add nothing.
+  const unlocatedResult = await fetchUnlocatedSamples(authClient as unknown as Parameters<typeof fetchUnlocatedSamples>[0]);
+  const unlocatedRows: SampleRow[] = (unlocatedResult.status === 'ok' ? unlocatedResult.data.unlocated_samples : [])
+    .filter((sample) => selectedIds.has(sample.id) && !locatedIds.has(sample.id))
+    .map((sample) => ({
+      id: sample.id,
+      station_id: sample.station_id,
+      display_name: sample.display_name,
+      classification: sample.classification,
+      coordinate_quality_tier: '',
+      source_dra_id: sample.source_dra_id,
+      bc_region: sample.bc_region,
+      waterbody: sample.waterbody,
+      geometry: undefined,
+    }));
+  const rows = [...locatedRows, ...unlocatedRows];
+  const unlocatedIdSet = new Set(unlocatedRows.map((sample) => sample.id));
   const csv = rowsToCsv([
     [
       'sample_id',
@@ -320,6 +351,7 @@ async function buildSelectionExport(
       'waterbody',
       'longitude',
       'latitude',
+      'coordinate_state',
     ],
     ...rows.map((sample) => [
       sample.id,
@@ -333,6 +365,7 @@ async function buildSelectionExport(
       sample.waterbody ?? '',
       String(sample.geometry?.coordinates?.[0] ?? ''),
       String(sample.geometry?.coordinates?.[1] ?? ''),
+      unlocatedIdSet.has(sample.id) ? 'unlocated' : 'located',
     ]),
   ]);
   return {
@@ -343,23 +376,86 @@ async function buildSelectionExport(
   };
 }
 
+/**
+ * Zero-area samples probe: returns true only when the samples RPC answers and its
+ * data_snapshot_version carries no S8 marker (the migration is genuinely absent). Any error or
+ * unreadable answer returns false, so the caller fails closed ('unknown').
+ */
+async function snapshotProvesPreS8(authClient: SupabaseClient): Promise<boolean> {
+  try {
+    const { data, error } = await authClient
+      .schema('matrix_map')
+      .rpc('fetch_samples_with_hidden_summary', {
+        p_bbox: { min_lng: 0, min_lat: 0, max_lng: 0, max_lat: 0 },
+      });
+    if (error || data === null || typeof data !== 'object' || Array.isArray(data)) return false;
+    const version = (data as { data_snapshot_version?: unknown }).data_snapshot_version;
+    return typeof version === 'string' && !snapshotShowsS8(version);
+  } catch {
+    return false;
+  }
+}
+
 async function buildMeasurementsExport(
   authClient: SupabaseClient,
   payload: ExportPayload,
 ): Promise<{ csv: string; filename: string; rowCount: number; byteLength: number } | NextResponse> {
-  const { data, error } = await authClient
+  // S8: rows and the caller-visible release map are read in ONE database snapshot
+  // (fetch_measurements_with_release_state), so a concurrent publication, unpublication, soft delete
+  // or restore can never put a held S3 row in the CSV as "eligible" (Leg 1a M7 P3-9).
+  let data: unknown;
+  let releaseUnknown: boolean;
+  let releaseByDra: Record<string, ReleaseControlledDra> = {};
+  const combined = await authClient
     .schema('matrix_map')
-    .rpc('fetch_measurements_for_samples', {
+    .rpc('fetch_measurements_with_release_state', {
       p_sample_ids: payload.selected_sample_ids,
     });
-
-  if (error) {
+  if (!combined.error) {
+    const body = combined.data !== null && typeof combined.data === 'object' && !Array.isArray(combined.data)
+      ? (combined.data as { rows?: unknown; release_controlled_dras?: unknown })
+      : null;
+    if (!body || !Array.isArray(body.rows)) {
+      return NextResponse.json(
+        { error: 'measurement_refetch_failed', detail: 'unreadable measurements payload' },
+        { status: 500 },
+      );
+    }
+    data = body.rows;
+    const dras = parseReleaseControlledDras(body.release_controlled_dras);
+    releaseUnknown = dras === null;
+    releaseByDra = buildReleaseControlMap(dras ?? []);
+  } else if (!isRpcMissingError(combined.error)) {
     return NextResponse.json(
-      { error: 'measurement_refetch_failed', detail: error.message },
+      { error: 'measurement_refetch_failed', detail: combined.error.message },
       { status: 500 },
     );
+  } else {
+    // Combined RPC absent: baseline ("eligible") only when the migration is genuinely absent, i.e.
+    // BOTH S8 read RPCs are missing too. Release control present without the combined RPC is a
+    // half-applied deployment: rows are exported with eligibility 'unknown' (fail closed).
+    const legacy = await authClient
+      .schema('matrix_map')
+      .rpc('fetch_measurements_for_samples', {
+        p_sample_ids: payload.selected_sample_ids,
+      });
+    if (legacy.error) {
+      return NextResponse.json(
+        { error: 'measurement_refetch_failed', detail: legacy.error.message },
+        { status: 500 },
+      );
+    }
+    data = legacy.data;
+    const releaseResult = await fetchReleaseControlledDras(authClient as unknown as Parameters<typeof fetchReleaseControlledDras>[0]);
+    if (releaseResult.status === 'missing') {
+      const probe = await fetchUnlocatedSamples(authClient as unknown as Parameters<typeof fetchUnlocatedSamples>[0]);
+      // All S8 read RPCs missing is baseline only if the samples RPC (same name before and after the
+      // migration, so a stale schema cache cannot hide it) shows no S8 marker (luna M7 P2).
+      releaseUnknown = probe.status !== 'missing' || !(await snapshotProvesPreS8(authClient));
+    } else {
+      releaseUnknown = true;
+    }
   }
-
   const filters = payload.filters ?? {};
   const mediumSet = new Set(filters.mediums ?? []);
   const substanceIdSet = new Set(filters.substance_ids ?? []);
@@ -404,6 +500,10 @@ async function buildMeasurementsExport(
       'classification',
       'source_dra_id',
       'source_dra_title',
+      'statistics_eligibility',
+      'statistics_exclusion_reason',
+      'release_caveat',
+      'coordinate_state',
     ],
     ...rows.map((row) => [
       row.sample_id,
@@ -424,6 +524,10 @@ async function buildMeasurementsExport(
       row.classification,
       row.source_dra_id ?? '',
       row.source_dra_title ?? '',
+      releaseUnknown ? 'unknown' : releaseStatisticsExcluded(row.source_dra_id, releaseByDra) ? 'excluded' : 'eligible',
+      !releaseUnknown && releaseStatisticsExcluded(row.source_dra_id, releaseByDra) ? S3_EXCLUSION_REASON : '',
+      releaseUnknown ? '' : (row.source_dra_id && releaseByDra[row.source_dra_id]?.release_caveat) || '',
+      row.coordinate_quality_tier === '' ? 'unlocated' : 'located',
     ]),
   ]);
   return {
@@ -432,6 +536,13 @@ async function buildMeasurementsExport(
     rowCount: rows.length,
     byteLength: Buffer.byteLength(csv, 'utf8'),
   };
+}
+
+function releaseStatisticsExcluded(
+  draId: string | null,
+  releaseByDra: ReturnType<typeof buildReleaseControlMap>,
+): boolean {
+  return draId !== null && releaseByDra[draId]?.statistics_mode === 'S3';
 }
 
 function normalizeSamples(value: unknown): SampleRow[] {

@@ -17,13 +17,14 @@
 
 import React from 'react';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, act } from '@testing-library/react';
 import type { IdentifiedFeature } from '@/lib/maps/wms-identify';
-import type { MatrixMapData, MatrixSample } from '@/app/(dashboard)/matrix-map/types';
+import type { MatrixMapData, MatrixSample, UnlocatedSample } from '@/app/(dashboard)/matrix-map/types';
 import { useMatrixMapIdentifyStore } from '@/stores/matrix-map/identifyStore';
 import { useMatrixMapSelectionStore } from '@/stores/matrix-map/selectionStore';
 import { useMatrixMapMeasurementStore } from '@/stores/matrix-map/measurementStore';
 import type { MatrixMapMeasurementRow } from '@/stores/matrix-map/measurementStore';
+import { useMatrixMapReleaseControlStore } from '@/stores/matrix-map/releaseControlStore';
 import { MatrixMapLeftPanel } from '../MatrixMapLeftPanel';
 
 vi.mock('@/lib/admin-utils', () => ({
@@ -169,10 +170,26 @@ describe('MatrixMapLeftPanel -- PR-MAP-10 identify list wiring', () => {
     expect(screen.getByText(/1 selected station has unclassified status/)).toBeInTheDocument();
   });
 
+  // S8 item C: the old text claimed unknown stations were EXCLUDED from UTL computation and
+  // pointed at a non-interactive "Override ... here" span. stats.ts never excludes by
+  // classification, so the claim was false. Updated to the accurate statement.
+  it('states accurately that unclassified stations ARE included in statistics (no false EXCLUDED claim)', () => {
+    useMatrixMapSelectionStore.setState({
+      selectedSampleIds: ['ref-1', 'unk-1'],
+      selectedSampleId: null,
+    });
+    renderPanel();
+    expect(screen.getByText(/are included in the statistics unless you exclude them/)).toBeInTheDocument();
+    expect(screen.queryByText(/EXCLUDED/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Override their classification/)).not.toBeInTheDocument();
+  });
+
   // Phase 1: the stats-shell mounts MatrixMapSelectionStats.
   // When the measurement store has not fetched yet (selectedIdKey=''),
   // ready=false so the shell shows the loading state.
   it('renders the stats-shell when a selection is active (Phase 1: shows stats UI)', () => {
+    // Release state resolved (migration absent); idle would show the release-pending notice instead.
+    useMatrixMapReleaseControlStore.setState({ status: 'missing' });
     useMatrixMapSelectionStore.setState({
       selectedSampleIds: ['ref-1'],
       selectedSampleId: 'ref-1',
@@ -225,3 +242,113 @@ function makeMeasurementRow(over: Partial<MatrixMapMeasurementRow> = {}): Matrix
     ...over,
   };
 }
+
+
+function makeUnlocated(over: Partial<UnlocatedSample> = {}): UnlocatedSample {
+  return {
+    id: 'unloc-1',
+    bnrrm_station_id: null,
+    station_id: 'NL-1',
+    display_name: 'Synthetic No Location 1',
+    geometry: null,
+    coordinate_quality_tier: null,
+    coordinate_state: 'unlocated',
+    coordinate_source: 'none',
+    classification: 'impacted',
+    classification_source: 'steward',
+    classification_rationale: null,
+    classification_confidence: null,
+    source_dra_id: 'dra-x',
+    public: true,
+    bc_region: null,
+    waterbody: null,
+    waterbody_type: null,
+    ...over,
+  };
+}
+
+describe('MatrixMapLeftPanel -- S8 No location group', () => {
+  beforeEach(() => {
+    useMatrixMapSelectionStore.setState({
+      selectedSampleId: null,
+      selectedSampleIds: [],
+      panRequestedSampleId: null,
+      panRequestSeq: 0,
+    });
+    useMatrixMapMeasurementStore.getState().clear();
+  });
+
+  it('renders no group when there are no unlocated samples (baseline unchanged)', () => {
+    renderPanel();
+    expect(screen.queryByTestId('matrix-map-left-panel-no-location-group')).not.toBeInTheDocument();
+    expect(screen.queryByText(/No verified location/)).not.toBeInTheDocument();
+  });
+
+  it('lists unlocated samples with the explanatory line and selects through the shared store', () => {
+    render(
+      <MatrixMapLeftPanel
+        initialMapData={MAP_DATA}
+        unlocatedSamples={[makeUnlocated(), makeUnlocated({ id: 'unloc-2', display_name: 'Synthetic No Location 2' })]}
+      />,
+    );
+    expect(screen.getByTestId('matrix-map-left-panel-no-location-group')).toBeInTheDocument();
+    expect(screen.getByText('No verified location. Not shown on the map.')).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText('Synthetic No Location 1'));
+    expect(useMatrixMapSelectionStore.getState().selectedSampleIds).toEqual(['unloc-1']);
+    // Selection of an unlocated sample resolves into the Selection summary (composition).
+    expect(screen.getByText('1 selected (0 reference, 1 impacted, 0 unknown)')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('Select all without location'));
+    expect(useMatrixMapSelectionStore.getState().selectedSampleIds).toEqual(['unloc-1', 'unloc-2']);
+  });
+
+  it('select-all is offered only while the result fits the export selection limit (luna M8 P2-3)', () => {
+    // 999 already selected + 2 unlocated = 1001 > 1000: select-all would make the CSV export fail.
+    useMatrixMapSelectionStore.setState({
+      selectedSampleIds: Array.from({ length: 999 }, (_, i) => `sel-${i}`),
+    });
+    const two = [makeUnlocated(), makeUnlocated({ id: 'unloc-2', display_name: 'Synthetic No Location 2' })];
+    const { unmount } = render(<MatrixMapLeftPanel initialMapData={MAP_DATA} unlocatedSamples={two} />);
+    expect(screen.queryByText('Select all without location')).not.toBeInTheDocument();
+    expect(screen.getByTestId('matrix-map-no-location-select-all-limit').textContent).toContain('1000');
+    unmount();
+    // Exactly at the limit (998 + 2 = 1000): offered.
+    useMatrixMapSelectionStore.setState({
+      selectedSampleIds: Array.from({ length: 998 }, (_, i) => `sel-${i}`),
+    });
+    render(<MatrixMapLeftPanel initialMapData={MAP_DATA} unlocatedSamples={two} />);
+    expect(screen.getByText('Select all without location')).toBeInTheDocument();
+    expect(screen.queryByTestId('matrix-map-no-location-select-all-limit')).not.toBeInTheDocument();
+  });
+
+  it('already-selected unlocated ids count once toward the limit (Leg 1a M10 P3-1/P3-2)', () => {
+    const two = [makeUnlocated(), makeUnlocated({ id: 'unloc-2', display_name: 'Synthetic No Location 2' })];
+    // 998 others + unloc-1 already selected = 999; union with both unlocated = 1000 (a plain sum is 1001).
+    useMatrixMapSelectionStore.setState({
+      selectedSampleIds: [...Array.from({ length: 998 }, (_, i) => `sel-${i}`), 'unloc-1'],
+    });
+    const { unmount } = render(<MatrixMapLeftPanel initialMapData={MAP_DATA} unlocatedSamples={two} />);
+    expect(screen.getByText('Select all without location')).toBeInTheDocument();
+    unmount();
+    // Over the limit but every unlocated sample is already selected: no button and no limit message.
+    useMatrixMapSelectionStore.setState({
+      selectedSampleIds: [...Array.from({ length: 1000 }, (_, i) => `sel-${i}`), 'unloc-1', 'unloc-2'],
+    });
+    render(<MatrixMapLeftPanel initialMapData={MAP_DATA} unlocatedSamples={two} />);
+    expect(screen.queryByText('Select all without location')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('matrix-map-no-location-select-all-limit')).not.toBeInTheDocument();
+  });
+});
+
+describe('MatrixMapLeftPanel -- S8 unlocated load error (F2)', () => {
+  const MSG = 'Samples without location could not be loaded.';
+  it('shows the failure message only when the unlocated RPC errored, not when missing', () => {
+    useMatrixMapReleaseControlStore.getState().reset();
+    useMatrixMapReleaseControlStore.setState({ unlocatedStatus: 'missing' });
+    const { unmount } = render(<MatrixMapLeftPanel initialMapData={MAP_DATA} />);
+    expect(screen.queryByText(MSG)).not.toBeInTheDocument();
+    act(() => useMatrixMapReleaseControlStore.setState({ unlocatedStatus: 'error' }));
+    expect(screen.getByText(MSG)).toBeInTheDocument();
+    unmount();
+    useMatrixMapReleaseControlStore.getState().reset();
+  });
+});

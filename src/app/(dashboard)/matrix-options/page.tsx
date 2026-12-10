@@ -126,6 +126,7 @@ export default async function MatrixOptionsPage({ searchParams }: MatrixOptionsP
         fetchErrorMessage={fetchErrorMessage}
         siteAggregateData={siteAggregateData}
         siteAggregateFetchErrorMessage={siteAggregateFetchErrorMessage}
+        servedUserId={user?.id ?? null}
       />
     </div>
   );

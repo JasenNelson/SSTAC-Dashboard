@@ -147,6 +147,7 @@ export default async function MatrixMapPage() {
           fetchErrorMessage={fetchErrorMessage}
           siteAggregateData={siteAggregateData}
           siteAggregateFetchErrorMessage={siteAggregateFetchErrorMessage}
+          servedUserId={user.id}
         />
       </div>
     </div>

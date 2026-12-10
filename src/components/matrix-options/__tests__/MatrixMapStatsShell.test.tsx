@@ -1,10 +1,11 @@
 import React from 'react';
-import { describe, it, expect, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { render, screen, act } from '@testing-library/react';
 import { MatrixMapStatsShell } from '../MatrixMapStatsShell';
 import { useMatrixMapMeasurementStore } from '@/stores/matrix-map/measurementStore';
 import { useMatrixMapFilterStore, DEFAULT_MATRIX_MAP_FILTER_STATE } from '@/stores/matrix-map/filterStore';
 import { useMatrixMapSelectionStore } from '@/stores/matrix-map/selectionStore';
+import { useMatrixMapReleaseControlStore } from '@/stores/matrix-map/releaseControlStore';
 import type { MatrixMapSelectionStatsProps } from '../MatrixMapSelectionStats';
 
 // Mock the Zustand stores
@@ -36,6 +37,11 @@ vi.mock('../MatrixMapSelectionStats', () => ({
 }));
 
 describe('MatrixMapStatsShell', () => {
+  beforeEach(() => {
+    // Release state resolved (migration absent): stats render as before.
+    useMatrixMapReleaseControlStore.setState({ status: 'missing' });
+  });
+
   it('renders correctly with default store values', () => {
     vi.mocked(useMatrixMapMeasurementStore).mockImplementation((selector: (state: ReturnType<typeof useMatrixMapMeasurementStore.getState>) => unknown) => {
       const state = {
@@ -160,5 +166,33 @@ describe('MatrixMapStatsShell', () => {
     render(<MatrixMapStatsShell />);
     
     expect(screen.getByTestId('error')).toHaveTextContent('Test error message');
+  });
+  it('G2: renders no statistics while release state is idle or loading', () => {
+    vi.mocked(useMatrixMapMeasurementStore).mockImplementation((selector: (state: ReturnType<typeof useMatrixMapMeasurementStore.getState>) => unknown) =>
+      selector({ rows: [], isLoading: false, errorMessage: null, selectedIdKey: 'sample-1' } as unknown as ReturnType<typeof useMatrixMapMeasurementStore.getState>));
+    vi.mocked(useMatrixMapSelectionStore).mockImplementation((selector: (state: ReturnType<typeof useMatrixMapSelectionStore.getState>) => unknown) =>
+      selector({ selectedSampleIds: ['sample-1'] } as ReturnType<typeof useMatrixMapSelectionStore.getState>));
+    vi.mocked(useMatrixMapFilterStore).mockImplementation((selector: (state: ReturnType<typeof useMatrixMapFilterStore.getState>) => unknown) =>
+      selector({ filterState: DEFAULT_MATRIX_MAP_FILTER_STATE } as ReturnType<typeof useMatrixMapFilterStore.getState>));
+
+    useMatrixMapReleaseControlStore.setState({ status: 'idle' });
+    render(<MatrixMapStatsShell />);
+    expect(screen.getByTestId('matrix-map-stats-release-pending').textContent).toBe(
+      'Checking release-control state before computing statistics.',
+    );
+    expect(screen.queryByTestId('mock-stats-child')).not.toBeInTheDocument();
+
+    act(() => useMatrixMapReleaseControlStore.setState({ status: 'loading' }));
+    expect(screen.getByTestId('matrix-map-stats-release-pending')).toBeInTheDocument();
+    expect(screen.queryByTestId('mock-stats-child')).not.toBeInTheDocument();
+
+    // missing: identical to the pre-S8 baseline (stats render, no pending notice).
+    act(() => useMatrixMapReleaseControlStore.setState({ status: 'missing' }));
+    expect(screen.queryByTestId('matrix-map-stats-release-pending')).not.toBeInTheDocument();
+    expect(screen.getByTestId('mock-stats-child')).toBeInTheDocument();
+
+    act(() => useMatrixMapReleaseControlStore.setState({ status: 'ready' }));
+    expect(screen.queryByTestId('matrix-map-stats-release-pending')).not.toBeInTheDocument();
+    expect(screen.getByTestId('mock-stats-child')).toBeInTheDocument();
   });
 });

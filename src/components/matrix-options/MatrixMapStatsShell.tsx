@@ -9,10 +9,17 @@
 //
 // Plain ASCII only (code point <= 127).
 
+import { useMemo } from 'react';
 import { useMatrixMapMeasurementStore } from '@/stores/matrix-map/measurementStore';
 import { useMatrixMapFilterStore } from '@/stores/matrix-map/filterStore';
 import { useMatrixMapSelectionStore } from '@/stores/matrix-map/selectionStore';
+import { useMatrixMapReleaseControlStore } from '@/stores/matrix-map/releaseControlStore';
+import { RELEASE_UNKNOWN_MESSAGE, s3DraIdSet, type RowsReleaseState } from '@/lib/matrix-map/s8-release';
 import { MatrixMapSelectionStats } from './MatrixMapSelectionStats';
+
+const NO_EXCLUSIONS: ReadonlySet<string> = new Set();
+// An absent classification is treated as pending (fail closed: statistics withheld when rows exist).
+const PENDING_ROWS_RELEASE: RowsReleaseState = { status: 'pending' };
 
 export function MatrixMapStatsShell() {
   const rows = useMatrixMapMeasurementStore((s) => s.rows);
@@ -21,6 +28,18 @@ export function MatrixMapStatsShell() {
   const selectedIdKey = useMatrixMapMeasurementStore((s) => s.selectedIdKey);
   const selectedSampleIds = useMatrixMapSelectionStore((s) => s.selectedSampleIds);
   const filterState = useMatrixMapFilterStore((s) => s.filterState);
+  // S8: exclusions come ONLY from the release map read together with the rows (same DB snapshot).
+  const rowsRelease = useMatrixMapMeasurementStore((s) => s.rowsRelease ?? PENDING_ROWS_RELEASE);
+  const storeUnknown = useMatrixMapReleaseControlStore((s) => s.draStatus === 'error');
+  const releaseUnknown = storeUnknown || (rows.length > 0 && rowsRelease.status === 'unknown');
+  const releaseLoading = useMatrixMapReleaseControlStore(
+    (s) => s.status === 'idle' || s.status === 'loading',
+  );
+  const releasePending = releaseLoading || (rows.length > 0 && rowsRelease.status === 'pending');
+  const excludedDraIds = useMemo(
+    () => (rowsRelease.status === 'ok' ? s3DraIdSet(rowsRelease.byDraId) : NO_EXCLUSIONS),
+    [rowsRelease],
+  );
 
   // The store is "ready" only when a fetch has completed for the CURRENT
   // selection. Comparing the measurement store's key against the live
@@ -37,13 +56,36 @@ export function MatrixMapStatsShell() {
       data-testid="matrix-map-left-panel-stats-shell"
       className="space-y-1"
     >
-      <MatrixMapSelectionStats
-        rows={rows}
-        filterState={filterState}
-        isLoading={isLoading}
-        errorMessage={errorMessage}
-        ready={ready}
-      />
+      {releaseUnknown && selectedSampleIds.length > 0 && (
+        <div
+          data-testid="matrix-map-stats-release-unknown"
+          role="alert"
+          className="rounded-lg border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/30 p-3 text-xs text-red-900 dark:text-red-100 leading-relaxed"
+        >
+          {RELEASE_UNKNOWN_MESSAGE}
+        </div>
+      )}
+      {releaseUnknown && selectedSampleIds.length > 0 ? (
+        // Fail closed: without the release-control map, S3 rows cannot be excluded.
+        null
+      ) : releasePending && selectedSampleIds.length > 0 ? (
+        // Never show statistics computed without release exclusions.
+        <div
+          data-testid="matrix-map-stats-release-pending"
+          className="rounded-lg border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-900/30 p-3 text-xs text-slate-700 dark:text-slate-200 leading-relaxed"
+        >
+          Checking release-control state before computing statistics.
+        </div>
+      ) : (
+        <MatrixMapSelectionStats
+          rows={rows}
+          filterState={filterState}
+          isLoading={isLoading}
+          errorMessage={errorMessage}
+          ready={ready}
+          excludedDraIds={excludedDraIds}
+        />
+      )}
     </div>
   );
 }

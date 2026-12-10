@@ -84,7 +84,7 @@ export interface MatrixSample {
   // matrix_map.samples DDL (PR-MAP-1 schema migration). Fields below
   // marked NOT NULL in the DB are non-nullable in TS; only the truly
   // nullable columns retain `| null`.
-  bnrrm_station_id: number;          // integer NOT NULL UNIQUE
+  bnrrm_station_id: number | null;   // integer UNIQUE; null for samples created after the S8 release-control migration
   station_id: string;                // text NOT NULL
   display_name: string;              // text NOT NULL
   geometry: GeoJsonPoint;            // geography(Point, 4326) NOT NULL
@@ -99,6 +99,43 @@ export interface MatrixSample {
   bc_region: string | null;          // text (nullable)
   waterbody: string | null;          // text (nullable)
   waterbody_type: string | null;     // text (nullable)
+}
+
+/**
+ * S8 admin staging: a sample with no verified location. It is NEVER plotted on the
+ * map, never part of marker/bbox/cluster code, and is delivered by the separate RPC
+ * matrix_map.fetch_unlocated_samples(). Deliberately a separate type (not a nullable
+ * MatrixSample.geometry) so every located-sample code path stays unchanged.
+ */
+export interface UnlocatedSample {
+  id: string;
+  bnrrm_station_id: number | null;
+  station_id: string;
+  display_name: string;
+  geometry: null;
+  coordinate_quality_tier: null;
+  coordinate_state: 'unlocated';
+  coordinate_source: string;
+  classification: Classification;
+  classification_source: ClassificationSource;
+  classification_rationale: string | null;
+  classification_confidence: ClassificationConfidence | null;
+  source_dra_id: string | null;
+  public: boolean;
+  bc_region: string | null;
+  waterbody: string | null;
+  waterbody_type: string | null;
+}
+
+/** Statistics mode of a release-controlled DRA. S3 = not authorized for statistics. */
+export type ReleaseStatisticsMode = 'S1' | 'S3';
+
+/** One row of matrix_map.fetch_release_controlled_dras(). */
+export interface ReleaseControlledDra {
+  dra_id: string;
+  statistics_mode: ReleaseStatisticsMode;
+  release_caveat: string | null;
+  on_hold: boolean;
 }
 
 /**

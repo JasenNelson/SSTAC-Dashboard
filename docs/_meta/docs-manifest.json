@@ -265,13 +265,22 @@
       },
       "committed_migrations_referencing_site_aggregate": {
         "status": "verified",
-        "value": "0 of 48 files under supabase/migrations/",
-        "source": "Repository grep at origin/main 9e501267. The Option C schema is LIVE in the database but has no committed migration; it exists in-repo only as draft SQL under docs/design/matrix-map/. VOLATILE: the 48 denominator changes on the very next migration added, so re-derive rather than citing this value forward.",
-        "last_verified": "2026-08-03"
+        "value": "1 of 51 files under supabase/migrations/ (the unapplied S8 release-control draft 20261208120000, whose only site_aggregate references are a guard trigger on, and an existence check against, the live site_aggregate_publications table); 0 files create the Option C schema",
+        "source": "Repository grep on branch feat/s8-admin-staging-20261208 (base origin/main 27efa1a4). The Option C schema is LIVE in the database but has no committed migration that creates it; it exists in-repo only as draft SQL under docs/design/matrix-map/. VOLATILE: the 51 denominator changes on the very next migration added, so re-derive rather than citing this value forward.",
+        "last_verified": "2026-12-09"
       }
     }
   },
   "facts_history": {
+    "committed_migrations_referencing_site_aggregate_2026_08_03": {
+      "status": "superseded",
+      "superseded_on": "2026-12-09",
+      "superseded_by": "facts.option_c_d2_apply.committed_migrations_referencing_site_aggregate = 1 of 51 files (2026-12-09; S8 admin-staging branch, base origin/main 27efa1a4).",
+      "value": "0 of 48 files under supabase/migrations/",
+      "source": "Repository grep at origin/main 9e501267. The Option C schema is LIVE in the database but has no committed migration; it exists in-repo only as draft SQL under docs/design/matrix-map/. VOLATILE: the 48 denominator changes on the very next migration added, so re-derive rather than citing this value forward.",
+      "last_verified": "2026-08-03",
+      "note": "Prior live facts.option_c_d2_apply.committed_migrations_referencing_site_aggregate, moved to facts_history per facts_policy.live_vs_history_rule when re-derived on 2026-12-09 on the S8 admin-staging branch. Added by hand."
+    },
     "current_grade_2026_01_25_pre_2026_07_18_reanalysis": {
       "status": "superseded",
       "value": "A (90%)",
@@ -3505,7 +3514,7 @@
         "option-c",
         "status"
       ],
-      "notes": "SINGLE current-status entrypoint for the Matrix Options / Matrix Map / Option C lane. Lane-scoped ONLY -- it does not claim global project status, which remains docs/INDEX.md plus facts. Records the Option C and Matrix Options baseline and, in section 3.6, the Guided R2 release (PR #833 merged as a1250067 and deployed to production 2026-11-22; Guided R2 writes enabled in production since 2026-11-22T17:10:53Z; authenticated reviewer save/reload/finish, administrator guided view and guided CSV smoke GREEN with the smoke data cleaned to guided 0/0/0 and legacy 2/12; rollback and kill-switch boundaries; Docker full-stack preview route retired); it routes Guided R2 architecture to docs/design/matrix-options/GUIDED_R2_REVIEW_ARCHITECTURE.md. Release state (push, merge, deployment, activation) is recorded canonically, with dates, in section 3.6."
+      "notes": "SINGLE current-status entrypoint for the Matrix Options / Matrix Map / Option C lane. Lane-scoped ONLY -- it does not claim global project status, which remains docs/INDEX.md plus facts. Records the Option C and Matrix Options baseline and, in section 1.6 (dated 2026-12-09), the committed but UNAPPLIED S8 admin-only staging release-control draft, and, in section 3.6, the Guided R2 release (PR #833 merged as a1250067 and deployed to production 2026-11-22; Guided R2 writes enabled in production since 2026-11-22T17:10:53Z; authenticated reviewer save/reload/finish, administrator guided view and guided CSV smoke GREEN with the smoke data cleaned to guided 0/0/0 and legacy 2/12; rollback and kill-switch boundaries; Docker full-stack preview route retired); it routes Guided R2 architecture to docs/design/matrix-options/GUIDED_R2_REVIEW_ARCHITECTURE.md. Release state (push, merge, deployment, activation) is recorded canonically, with dates, in section 3.6."
     },
     {
       "id": "matrix_options.guided_r2_review_architecture",

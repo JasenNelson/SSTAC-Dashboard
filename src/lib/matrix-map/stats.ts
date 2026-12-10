@@ -124,7 +124,12 @@ export interface StatsBucket {
 export interface StatsResult {
   buckets: StatsBucket[];
   totalRows: number;
+  // Rows that pass the filters (what the table displays) = N.
   filteredRows: number;
+  // S8 release control: of the N displayed rows, M are eligible for statistics and K are
+  // excluded because their source DRA has release statistics mode S3. N = M + K.
+  eligibleRows: number;
+  excludedRows: number;
 }
 
 // Input to computeSelectionStats (accepts the raw store rows + filter state).
@@ -132,6 +137,9 @@ export interface StatsInput {
   rows: MatrixMapMeasurementRow[];
   filterState: MatrixMapFilterState;
   censoredMethod?: 'KM' | 'ROS' | 'DL2';
+  // DRA ids whose rows are excluded from statistics (release statistics mode S3). The rows
+  // stay in the table / export; only the statistics skip them. Omitted -> nothing excluded.
+  excludedDraIds?: ReadonlySet<string>;
 }
 
 // ---------------------------------------------------------------------------
@@ -259,8 +267,13 @@ function parseValue(raw: number | string | null): ParseResult {
 // ---------------------------------------------------------------------------
 
 export function computeSelectionStats(input: StatsInput): StatsResult {
-  const { rows, filterState, censoredMethod = 'KM' } = input;
-  const filtered = filterMeasurementRows(rows, filterState);
+  const { rows, filterState, censoredMethod = 'KM', excludedDraIds } = input;
+  const displayed = filterMeasurementRows(rows, filterState);
+  // S8: drop S3 rows from the statistics population only (NOT from filterMeasurementRows,
+  // which also drives the table and the map filter).
+  const filtered = excludedDraIds && excludedDraIds.size > 0
+    ? displayed.filter((row) => row.source_dra_id === null || !excludedDraIds.has(row.source_dra_id))
+    : displayed;
 
   // Group rows into buckets: key = <substance identity> + '__' + (unit ?? '').
   // Substance identity falls back through substance_key then display name
@@ -307,7 +320,9 @@ export function computeSelectionStats(input: StatsInput): StatsResult {
   return {
     buckets,
     totalRows: rows.length,
-    filteredRows: filtered.length,
+    filteredRows: displayed.length,
+    eligibleRows: filtered.length,
+    excludedRows: displayed.length - filtered.length,
   };
 }
 
