@@ -1,18 +1,17 @@
-import path from 'node:path';
-
 import { privateFixtureModeForLeg } from './matrix-paper-e2e-fixture-mode.mjs';
 
 const APPENDIX_L_GREP = 'v0.9.91 Appendix L inclusion';
 
-export function buildMatrixPaperE2EPlan({ cwd, githubActions }) {
-  const appendixLMode = githubActions
-    ? 'skip'
-    : privateFixtureModeForLeg('appendix-l-inclusion-only');
+// The full plan is identical locally and on GitHub Actions: the Appendix L leg
+// always runs in skip mode with no private asset directory. The required-mode
+// private fixture run is reachable only through the explicit
+// `--appendix-l-inclusion-only` command in matrix-paper-e2e.mjs.
+export function buildMatrixPaperE2EPlan() {
   const appendixLOverrides = {
     MATRIX_OPTIONS_PAPER_WORKSPACE: 'true',
     MATRIX_OPTIONS_PAPER_REVIEW_NAVIGATION: 'true',
-    MATRIX_PAPER_PRIVATE_FIXTURE: appendixLMode,
-    MATRIX_OPTIONS_PAPER_PRIVATE_ASSET_DIR: githubActions ? '' : path.resolve(cwd, 'candidate', 'paper'),
+    MATRIX_PAPER_PRIVATE_FIXTURE: 'skip',
+    MATRIX_OPTIONS_PAPER_PRIVATE_ASSET_DIR: '',
     E2E_AUTH_ENABLED: 'true',
   };
 
@@ -71,5 +70,8 @@ export function assertMatrixPaperE2EPlan(plan) {
   }
   if (appendixL.overrides.MATRIX_PAPER_PRIVATE_FIXTURE === 'skip' && appendixL.overrides.MATRIX_OPTIONS_PAPER_PRIVATE_ASSET_DIR) {
     throw new Error('The public Matrix Paper E2E Appendix L leg must not bind a private fixture directory.');
+  }
+  if (appendixL.overrides.MATRIX_PAPER_PRIVATE_FIXTURE !== 'skip') {
+    throw new Error('The full Matrix Paper E2E plan must run the Appendix L leg in skip mode; the required private fixture run is only the explicit --appendix-l-inclusion-only command.');
   }
 }
