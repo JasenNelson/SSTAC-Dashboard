@@ -26,7 +26,8 @@ section 3.6 carries its own dates (2026-11-20 scope and ledger facts; 2026-11-22
 activation and smoke record) and is not a claim that the earlier baseline sections were reverified
 then. Section 1.6, the re-derived migration figure and forward-consequence paragraph in section
 1.4, and item 5 of sections 7.1 and 8.2 carry their own 2026-12-09 date (S8 admin-only staging
-branch) and likewise do not reverify the baseline.
+branch), updated 2026-12-11 for the production application of that migration (section 1.6), and
+likewise do not reverify the baseline.
 **Supersedes for CURRENT status:** the dated Matrix Options status snapshots listed in section 6.
 
 ---
@@ -188,9 +189,10 @@ Two independent reasons, and it is important not to confuse them:
 ### 1.4 Repository-versus-database drift (IMPORTANT, unresolved)
 
 The Option C tables and RPCs are LIVE in the database but have NO committed migration that creates
-them. Re-derived 2026-12-09 on the S8 admin-staging branch: 1 of the 51 files under
-`supabase/migrations/` references `site_aggregate`, and it is the UNAPPLIED S8 release-control
-draft (section 1.6), whose only such references are a guard trigger on, and an existence check
+them. Re-derived 2026-12-09 on the S8 admin-staging branch (unchanged at origin/main 11d37bfb on
+2026-12-11): 1 of the 51 files under `supabase/migrations/` references `site_aggregate`, and it is
+the S8 release-control migration (section 1.6; applied to production 2026-12-11), whose only such
+references are a guard trigger on, and an existence check
 against, the live `site_aggregate_publications` table; it creates no Option C schema. The schema
 exists in the repo only as draft SQL at
 `docs/design/matrix-map/OPTION_C_PHASE2_SITE_AGGREGATE_PUBLICATIONS_DRAFT_2026_07_24.sql`.
@@ -202,9 +204,9 @@ real drift between deployed state and version-controlled state. Reconciling it i
 has its own migration-history implications, and `supabase/migrations/` is append-only and
 protected.
 
-The drift now has a forward consequence as well (2026-12-09): the S8 draft presupposes that
+The drift now has a forward consequence as well (2026-12-09): the S8 migration presupposes that
 live-only table, so it could not be applied to an environment provisioned from
-`supabase/migrations/` alone. Its local replica tests run against a live-shape bootstrap
+`supabase/migrations/` alone. (Production, where the table exists, received it on 2026-12-11.) Its local replica tests run against a live-shape bootstrap
 (`scripts/matrix-map/s8/replica/bootstrap_live_shape.sql`) whose objects are transcribed from live
 state, which covers this table among the others the migration touches.
 
@@ -223,7 +225,7 @@ is authorized.
 
 Historical R16-R20 artifacts remain evidence for their own bounded runs, not production authority.
 
-### 1.6 S8 admin-only staging release control -- COMMITTED DRAFT, NOT APPLIED (2026-12-09)
+### 1.6 S8 admin-only staging release control -- APPLIED 2026-12-11, NO S8 DATA (first written 2026-12-09)
 
 Branch `feat/s8-admin-staging-20261208` prepares, but does NOT perform, admin-only staging of the
 Aquatic S8 cohort inside the EXISTING Database surfaces (the Matrix Options Interactive Map tab and
@@ -231,7 +233,7 @@ the standalone map). It adds no new page, view or mode.
 
 What the branch contains:
 
-- An append-only, UNAPPLIED draft migration,
+- An append-only migration (applied to production 2026-12-11; see "Production application" below),
   `supabase/migrations/20261208120000_matrix_map_s8_release_control.sql`. It adds permanent
   release control for designated DRAs (release-control reference, consumer-hold marker, statistics
   mode, caveat), nullable source keys and provenance columns, a release-registration table bound to
@@ -257,18 +259,44 @@ What the branch contains:
   and a user-switch guard (auth sync epoch) so a page served for one user is never rendered for
   another.
 
-What has NOT happened: the migration has not been applied to any Supabase environment; no S8 row
-has been loaded; no catalog entry, grant, publication or hold change has been made; there has been
-no provider write.
+Production application (2026-12-11, owner-approved exact operation under the Supabase write gate):
+the exact committed bytes (SHA256 `31826e49...a876`) were applied once through a session-pooler
+applier as role `postgres` (the file owns its transaction), and one migration-history row was
+recorded with the repository version and name (`20261208120000`,
+`matrix_map_s8_release_control`), so for this migration the provider ledger and the repository
+agree (contrast LESSONS 2026-11-20). The applier's postflight and an independent read-only
+postflight were GREEN (all created objects, function fingerprints, grants and RLS as reviewed; row
+counts unchanged; zero release-controlled DRAs and registrations), and the member hidden-summary
+suppression is live. MCP `apply_migration` was not used. A signed-in admin smoke (auth session
+created and revoked; no application write) was owner-classified FUNCTIONAL_GREEN with one invalid
+harness assertion: the new release-aware RPCs answer 200, no S8 UI renders, and database counts
+were identical before and after.
+
+What has NOT happened: no S8 row has been loaded; no catalog entry, grant, release registration,
+publication or hold change has been made.
+
+Load readiness (2026-12-11): the smallest exact held candidate ("C1") is a single Total PCB point
+from the Aquatic S8 evidence. It is NOT loadable and no load is authorized: the Aquatic C1 evidence
+response keeps load permission false, and the catalog mapping is NOT_ESTABLISHED because two live
+catalog keys (`total_pcb`, `total_pcbs`) are both label-compatible and no tracked code or document
+defines Total PCB or routes it to one of them (both keys are mechanical slugs of differing source
+labels from the BN-RRM ETL, whose `alias_overrides` is empty and which never merges keys; the
+Matrix Options PCB key-consolidation brief concerns a different catalog and awaits an owner
+ruling). Resolving that is a catalog decision, not an inference from labels, counts or units. The
+loader now refuses any unresolved `AQUATIC_PENDING` placeholder or draft status (finding P2-1 of
+the C1 preparation review; branch `feat/s8-c1-loader-pending-refusal-20261211`). The migration
+file's own header still reads "DRAFT. NOT APPLIED"; that header is historical and the file is not
+edited (applied migrations are append-only).
 
 Review record for the committed bytes: Opus Leg 1a GREEN, codex `gpt-5.6-luna` with no findings,
 and the final codex `gpt-5.6-sol` xhigh round GREEN (no verified P0/P1/P2).
 
 Remaining gates, each separately OWNER-GATED and none pre-authorized by merging the branch:
 
-1. Applying the migration under the Supabase write gate (exact bytes, codex GREEN on them,
-   explicit owner approval). MCP `apply_migration` is not authorized for it.
-2. Any S8 load, which also needs the Aquatic deliverables: a released, hash-pinned typed export,
+1. DONE 2026-12-11: applying the migration under the Supabase write gate (exact bytes, codex
+   GREEN on the exact operation, explicit owner approval; MCP `apply_migration` not used).
+2. Any S8 load, which also needs the Aquatic deliverables: a hash-pinned HELD staging interchange
+   (explicitly not a consumer-release typed export),
    station-identity and overlap adjudication, document provenance, bound semantics, a catalog
    mapping, statistics and release dispositions, load permission, and an issued release-control
    reference for the cohort.
@@ -857,9 +885,9 @@ Grouped as requested. Items marked OWNER-GATED are decisions, not tasks this lan
    gate. Candidate creation, lifecycle Refresh Candidate, publish, and unpublish remain distinct
    actions and must not be combined or pre-authorized.
 4. R20/R20-C1 is frozen and is not a production prerequisite or a future live gate (section 1.5).
-5. S8 release control (section 1.6, dated 2026-12-09): applying the draft migration, any S8 load,
-   registering a member release, and any publication are separate OWNER-GATED steps. Merging the
-   branch authorizes none of them.
+5. S8 release control (section 1.6, dated 2026-12-09; migration applied 2026-12-11): any S8 load,
+   registering a member release, and any publication are separate OWNER-GATED steps. The first load
+   (candidate C1) is blocked on the Total PCB catalog mapping and on Aquatic load permission.
 
 ### 7.2 Catalog
 
@@ -1012,9 +1040,10 @@ are re-confirmed. Provenance is stated per item.
 4. **Whether the historical TOP50 "inhalation parked" Tier 7 ranking should be formally retired**
    in the THREE dated files that actually carry it (named and verified in section 6), or left as a
    historical record. The later TOP50 documents do not carry it and are not affected.
-5. **S8 release control (dated 2026-12-09).** Applying the draft migration, any S8 load,
-   registering a member release, and publication are separate owner gates; see sections 1.6 and
-   7.1 item 5.
+5. **S8 release control (dated 2026-12-09; migration applied 2026-12-11).** Any S8 load,
+   registering a member release, and publication are separate owner gates; the Total PCB catalog
+   key decision (`total_pcb` vs `total_pcbs`, or a documented synonym designation) is an open owner /
+   catalog decision that blocks the first load; see sections 1.6 and 7.1 item 5.
 
 ---
 
