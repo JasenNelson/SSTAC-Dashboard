@@ -26,7 +26,9 @@ section 3.6 carries its own dates (2026-11-20 scope and ledger facts; 2026-11-22
 activation and smoke record) and is not a claim that the earlier baseline sections were reverified
 then. Section 1.6, the re-derived migration figure and forward-consequence paragraph in section
 1.4, and item 5 of sections 7.1 and 8.2 carry their own 2026-12-09 date (S8 admin-only staging
-branch), updated 2026-12-11 for the production application of that migration (section 1.6), and
+branch), updated 2026-12-11 for the production application of that migration (section 1.6) and
+2026-12-12 for the Total PCB owner routing convention and loader hardening (section 1.6, and item 5
+of sections 7.1 and 8.2), and
 likewise do not reverify the baseline.
 **Supersedes for CURRENT status:** the dated Matrix Options status snapshots listed in section 6.
 
@@ -275,16 +277,43 @@ were identical before and after.
 What has NOT happened: no S8 row has been loaded; no catalog entry, grant, release registration,
 publication or hold change has been made.
 
-Load readiness (2026-12-11): the smallest exact held candidate ("C1") is a single Total PCB point
-from the Aquatic S8 evidence. It is NOT loadable and no load is authorized: the Aquatic C1 evidence
-response keeps load permission false, and the catalog mapping is NOT_ESTABLISHED because two live
-catalog keys (`total_pcb`, `total_pcbs`) are both label-compatible and no tracked code or document
-defines Total PCB or routes it to one of them (both keys are mechanical slugs of differing source
-labels from the BN-RRM ETL, whose `alias_overrides` is empty and which never merges keys; the
-Matrix Options PCB key-consolidation brief concerns a different catalog and awaits an owner
-ruling). Resolving that is a catalog decision, not an inference from labels, counts or units. The
-loader now refuses any unresolved `AQUATIC_PENDING` placeholder or draft status (finding P2-1 of
-the C1 preparation review; branch `feat/s8-c1-loader-pending-refusal-20261211`). The migration
+Load readiness (2026-12-11, updated 2026-12-12): the smallest exact held candidate ("C1") is a
+single Total PCB point from the Aquatic S8 evidence. It is NOT loadable and no load is authorized:
+Aquatic load permission (C1-Q6) remains false. On 2026-12-11 the catalog mapping was
+NOT_ESTABLISHED: two live catalog keys (`total_pcb`, `total_pcbs`) are both label-compatible, no
+tracked code or document defines Total PCB or routes it to one of them, and both keys are mechanical
+slugs of differing source labels from the BN-RRM ETL, whose `alias_overrides` is empty and which
+never merges keys. On 2026-12-12 Aquatic recorded an owner-selected routing CONVENTION for held S8
+reported Total PCB (relayed through HQ; the exact choice time is not established): route it to the
+existing key `total_pcbs`, as AQ-S8-TOTAL-PCB-OWNER-ROUTING-20261212 (SHA256 931fbbf6...). It is
+routing only: no synonymy with `total_pcb`, no method equivalence, comparability or background
+eligibility, no recalculation (the summation basis is not established in retained evidence), no
+catalog-wide canonical status and no change to `total_pcb`. It applies prospectively and does not extend silently: every occurrence needs
+its own exact binding. No catalog row changed. Correction: the 2026-12-11 text said the Matrix
+Options PCB key-consolidation brief "awaits an owner ruling". That was stale. The brief concerns the
+Matrix Options library catalog, not `matrix_map`; it was ruled 2026-07-13 to 2026-07-16 (D3 row of
+the catalog owner-decision register, section 8.1), with the cosmetic Total-PCBs re-key deferred
+behind QP and exact-write gates. It is context only and grants no `matrix_map` identity.
+
+The loader refuses any unresolved `AQUATIC_PENDING` placeholder or draft status (finding P2-1 of
+the C1 preparation review; branch `feat/s8-c1-loader-pending-refusal-20261211`). Since 2026-12-12
+(branch `feat/s8-c1-final-prep-20261212`) it also requires:
+
+- a per-occurrence catalog binding (mapping reference, decision SHA256, route key equal to the
+  substance map key, qualification text), written into each loaded row's notes, so the routing
+  decision stays resolvable from the stored row; an occurrence without a binding is rejected;
+- a non-blank reference (form checked) whenever the interchange grants load permission, naming the
+  Aquatic disposition that grants it;
+- a manifest pin of a fresh read-only overlap rerun (an earlier overlap screen is not evergreen; the
+  loader checks the pin's form, and its freshness is verified by the builder and the write-packet
+  review);
+- the running loader modules to be byte-identical (blob ids computed from the raw bytes) to the
+  reviewed commit pinned as `loader_git_sha`, with no extra entry in the loader directory, checked
+  before any database read; the per-occurrence bindings are checked for consistency even while load
+  permission is withheld, and in the offline validate mode.
+
+A dry-run still refuses while load permission is withheld; there is no preview mode that plans
+around that guard. The migration
 file's own header still reads "DRAFT. NOT APPLIED"; that header is historical and the file is not
 edited (applied migrations are append-only).
 
@@ -887,7 +916,8 @@ Grouped as requested. Items marked OWNER-GATED are decisions, not tasks this lan
 4. R20/R20-C1 is frozen and is not a production prerequisite or a future live gate (section 1.5).
 5. S8 release control (section 1.6, dated 2026-12-09; migration applied 2026-12-11): any S8 load,
    registering a member release, and any publication are separate OWNER-GATED steps. The first load
-   (candidate C1) is blocked on the Total PCB catalog mapping and on Aquatic load permission.
+   (candidate C1) is blocked on Aquatic load permission (C1-Q6 false). Its Total PCB mapping is
+   closed by the 2026-12-12 owner routing convention to `total_pcbs` (routing only; section 1.6).
 
 ### 7.2 Catalog
 
@@ -1040,10 +1070,12 @@ are re-confirmed. Provenance is stated per item.
 4. **Whether the historical TOP50 "inhalation parked" Tier 7 ranking should be formally retired**
    in the THREE dated files that actually carry it (named and verified in section 6), or left as a
    historical record. The later TOP50 documents do not carry it and are not affected.
-5. **S8 release control (dated 2026-12-09; migration applied 2026-12-11).** Any S8 load,
-   registering a member release, and publication are separate owner gates; the Total PCB catalog
-   key decision (`total_pcb` vs `total_pcbs`, or a documented synonym designation) is an open owner /
-   catalog decision that blocks the first load; see sections 1.6 and 7.1 item 5.
+5. **S8 release control (dated 2026-12-09; migration applied 2026-12-11; Total PCB routing
+   2026-12-12).** Any S8 load,
+   registering a member release, and publication are separate owner gates. The Total PCB mapping
+   for held S8 records was settled 2026-12-12 as an owner routing convention to `total_pcbs`:
+   routing only, never a synonym designation, and each occurrence is bound separately. The first
+   load remains blocked on Aquatic load permission; see sections 1.6 and 7.1 item 5.
 
 ---
 

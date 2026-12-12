@@ -13,9 +13,21 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import test_release_control_replica as rep  # noqa: E402
-from s8_aquatic_load import run  # noqa: E402
+import s8_aquatic_load  # noqa: E402
+from s8_aquatic_load import run as _run  # noqa: E402
 from s8_load_plan import PlanError  # noqa: E402
 from test_s8_load_plan import DRA_ID, EXPORT_SHA, export, manifest  # noqa: E402
+
+
+def run(*args, **kwargs):
+    # Synthetic manifests pin no real commit; the code-identity pin is unit-tested in test_s8_load_plan.py
+    # (including against a real git repository). Stubbed here only, for the duration of one call.
+    saved = s8_aquatic_load.verify_code_identity
+    s8_aquatic_load.verify_code_identity = lambda _sha: None
+    try:
+        return _run(*args, **kwargs)
+    finally:
+        s8_aquatic_load.verify_code_identity = saved
 
 setUpModule = rep.setUpModule  # noqa: N816
 tearDownModule = rep.tearDownModule  # noqa: N816

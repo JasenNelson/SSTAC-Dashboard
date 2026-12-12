@@ -33,7 +33,7 @@ from typing import Any
 
 SCHEMA = "s8-held-staging-interchange/v1"
 MANIFEST_SCHEMA = "s8-load-manifest/v2"
-HEX64 = re.compile(r"^[0-9a-f]{64}$")
+HEX64 = re.compile(r"^[0-9a-f]{64}\Z")  # \Z: "$" would also accept a trailing newline
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 ORIGINS = {"S8_NEW", "REUSED_S6", "REUSED_S7"}
@@ -208,7 +208,25 @@ def validate_manifest(m: dict) -> None:
     if not isinstance(smap, dict) or not smap:
         raise PlanError("manifest: substance_map must be a non-empty object analyte_id -> substance key")
     _req(m, "catalog_mapping_ref", "manifest")
-    _req(m, "loader_git_sha", "manifest")
+    # Per-record catalog binding (Aquatic C1 routing decision: each occurrence needs its own exact binding;
+    # a decision for one record is never extended silently to another). Every loaded or replayed row must
+    # name its own mapping ref and qualification; the planner writes both into that row's notes.
+    binds = _req(m, "occurrence_bindings", "manifest")
+    if not isinstance(binds, dict) or not binds:
+        raise PlanError("manifest: occurrence_bindings must be a non-empty object occurrence_id -> binding")
+    for occ_id, b in binds.items():
+        for f in ("catalog_mapping_ref", "route_to_key", "qualification"):
+            if not isinstance(b, dict) or not isinstance(b.get(f), str) or not b[f].strip():
+                raise PlanError(f"manifest: occurrence_bindings[{_short(str(occ_id))}].{f} must be a non-blank string")
+        if not HEX64.match(str(b.get("decision_sha256"))):
+            raise PlanError(f"manifest: occurrence_bindings[{_short(str(occ_id))}].decision_sha256 must be 64 lowercase hex")
+    # A prior overlap screen is not evergreen (Aquatic C1 review PCB_R5): every manifest pins the fresh
+    # read-only rerun it was built against, so the plan hash binds it.
+    for k in ("overlap_fresh_snapshot_sha256", "overlap_substantive_sha256"):
+        if not HEX64.match(str(_req(m, k, "manifest"))):
+            raise PlanError(f"manifest: {k} must be 64 lowercase hex (fresh read-only overlap rerun)")
+    if not re.match(r"^[0-9a-f]{40}\Z", str(_req(m, "loader_git_sha", "manifest"))):
+        raise PlanError("manifest: loader_git_sha must be a 40-char lowercase commit id")
 
 
 def validate_export(e: dict) -> None:
@@ -231,6 +249,12 @@ def validate_export(e: dict) -> None:
         _req(ap, k, "interchange.approvals")
     if ap.get("load_permission") not in (True, False):
         raise PlanError("interchange: approvals.load_permission must be true or false")
+    # A bare boolean is not evidence: a granted permission must name the Aquatic disposition that grants
+    # it, so the grant is bound through the interchange SHA256 into the manifest and the plan.
+    if ap["load_permission"] is True:
+        ref = ap.get("load_permission_ref")
+        if not isinstance(ref, str) or not ref.strip():
+            raise PlanError("interchange: approvals.load_permission_ref is required when load_permission is true")
     if ap.get("b4") not in ("ESTABLISHED", "NOT_ESTABLISHED"):
         raise PlanError("interchange: approvals.b4 must be ESTABLISHED or NOT_ESTABLISHED")
     src = _req(e, "source_document", "interchange")
@@ -305,6 +329,35 @@ def validate_export(e: dict) -> None:
             raise PlanError(f"{ctx}: BOUND requires bound_kind LESS_THAN")
         if r["role"] == "POINT" and r.get("bound_kind"):
             raise PlanError(f"{ctx}: POINT must not carry bound_kind")
+
+
+def validate_bindings(export: dict, manifest: dict) -> None:
+    """Cross-document check of the manifest's per-occurrence catalog bindings against the interchange. It
+    plans no rows; build_plan runs it before the load-permission refusal, and the validate mode and the C1
+    builder run it too, so a candidate pinned for adjudication is already internally consistent."""
+    binds = manifest["occurrence_bindings"]
+    records = {r["occurrence_id"]: r for r in export["records"]}
+    unknown = sorted(set(binds) - set(records))
+    if unknown:
+        raise PlanError(f"manifest: occurrence_bindings name occurrence(s) not in the interchange: "
+                        f"{[_short(str(u)) for u in unknown[:5]]}")
+    for occ_id, b in binds.items():  # every binding, whether or not its row loads this time
+        r = records[occ_id]
+        if r["role"] == "NOT_ANALYZED":
+            raise PlanError(f"occurrence_bindings[{_short(occ_id)}]: NOT_ANALYZED is never loaded or bound")
+        if b["route_to_key"] != manifest["substance_map"].get(r["analyte_id"]):
+            raise PlanError(f"occurrence_bindings[{_short(occ_id)}].route_to_key does not match the "
+                            "substance_map key for its analyte")
+
+
+def unbound_mapped_occurrences(export: dict, manifest: dict) -> list[str]:
+    """Records whose analyte IS mapped in substance_map (so they could load) but which carry no per-occurrence
+    binding. build_plan rejects each such row (MAPPING_REF_MISSING); the offline validate mode and the C1
+    builder treat any of them as an incomplete manifest."""
+    binds = manifest["occurrence_bindings"]
+    return sorted(r["occurrence_id"] for r in export["records"]
+                  if r["role"] != "NOT_ANALYZED" and r["analyte_id"] in manifest["substance_map"]
+                  and r["occurrence_id"] not in binds)
 
 
 def event_identity(namespace: str, ev: dict) -> str:
@@ -418,9 +471,11 @@ def build_plan(export: dict, export_sha256: str, manifest: dict, snap: Snapshot)
     if not snap.member_hidden_suppressed:
         raise PlanError("the live fetch_samples_with_hidden_summary does not suppress release-controlled DRAs "
                         "from the member hidden summary; apply the reviewed suppression before any load")
+    validate_bindings(export, manifest)
     ap = export["approvals"]
     if ap["load_permission"] is not True:
         raise PlanError("the interchange does not grant load permission (approvals.load_permission)")
+    binds = manifest["occurrence_bindings"]
     for k in ("overlap_disposition_ref", "overlap_candidate_list_sha256"):
         if not ap.get(k):
             raise PlanError(f"the interchange must carry approvals.{k} (adjudicated, hash-pinned overlap list)")
@@ -490,6 +545,10 @@ def build_plan(export: dict, export_sha256: str, manifest: dict, snap: Snapshot)
         if sub_key not in snap.substances:
             plan.rejected.append({"occurrence": occ, "reason": "SUBSTANCE_NOT_IN_CATALOG"})
             continue
+        bind = binds.get(r["occurrence_id"])
+        if bind is None:
+            plan.rejected.append({"occurrence": occ, "reason": "MAPPING_REF_MISSING"})
+            continue
         number = _decimal(r["number"], occ)
         ev = events[ev_key]
         is_bound = r["role"] == "BOUND"
@@ -503,7 +562,9 @@ def build_plan(export: dict, export_sha256: str, manifest: dict, snap: Snapshot)
             "notes": (f"printed: {r['printed_text']}; analyte as printed: {r['printed_analyte']}; "
                       f"original role: {r['original_role']}; candidate: {r['candidate_id']} "
                       f"({r['candidate_input']} line {r['original_line_number']} "
-                      f"sha256 {r['original_line_sha256']}); {BASIS_NOTE}"),
+                      f"sha256 {r['original_line_sha256']}); {BASIS_NOTE}; "
+                      f"catalog mapping: {bind['catalog_mapping_ref']} (decision sha256 {bind['decision_sha256']}); "
+                      f"{bind['qualification']}"),
             "source_origin": r["origin"], "source_adjudication_ref": r["adjudication_ref"],
             "release_disposition_ref": disp_ref,
         }
