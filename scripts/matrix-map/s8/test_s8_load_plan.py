@@ -7,7 +7,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from s8_load_plan import BASIS_NOTE, PlanError, Snapshot, build_plan  # noqa: E402
+from s8_load_plan import BASIS_NOTE, PlanError, Snapshot, build_plan, loads_strict  # noqa: E402
 
 NS = "a" * 64
 EXPORT_SHA = "b" * 64
@@ -180,6 +180,88 @@ class PlannerTests(unittest.TestCase):
         e["approvals"]["load_permission"] = False
         with self.assertRaises(PlanError):
             build_plan(e, EXPORT_SHA, manifest(), snap())
+
+    def test_unresolved_placeholders_refused_everywhere(self):
+        # Any AQUATIC_PENDING value or key, in either input and at any depth, refuses the load
+        # (C1 review P2-1: the presence-only ref checks would otherwise accept a placeholder).
+        manifest_paths = (("catalog_mapping_ref",), ("overlap_disposition_ref",), ("staging_disposition", "ref"),
+                          ("dra", "title"), ("dra", "citation"), ("dra", "release_control_ref"),
+                          ("dra", "consumer_hold_ref"), ("substance_map", "AN-A"))
+        for path in manifest_paths:
+            m = manifest()
+            node = m
+            for k in path[:-1]:
+                node = node[k]
+            node[path[-1]] = "AQUATIC_PENDING_SOMETHING"
+            with self.subTest(manifest=path), self.assertRaisesRegex(PlanError, "placeholder"):
+                build_plan(export(), EXPORT_SHA, m, snap())
+        export_paths = (("approvals", "extraction_fidelity_ref"), ("approvals", "staging_policy_ack_ref"),
+                        ("approvals", "overlap_disposition_ref"), ("source_document", "label"))
+        for path in export_paths:
+            e = export()
+            e[path[0]][path[1]] = "aquatic_pending_lowercase_too"
+            with self.subTest(export=path), self.assertRaisesRegex(PlanError, "placeholder"):
+                build_plan(e, EXPORT_SHA, manifest(), snap())
+        # A Unicode letter between the words is not a separator, so no match (and no false refusal).
+        m = manifest()
+        m["dra"]["citation"] = "AQUATIC\u00c9PENDING is a legitimate word here"
+        self.assertTrue(build_plan(export(), EXPORT_SHA, m, snap()).measurements)
+        for variant in ("AQUATIC-PENDING ref", "aquatic pending ref", "Aquatic.Pending"):
+            m = manifest()
+            m["catalog_mapping_ref"] = variant
+            with self.subTest(variant=variant), self.assertRaisesRegex(PlanError, "placeholder"):
+                build_plan(export(), EXPORT_SHA, m, snap())
+        e = export()
+        e["records"][1]["adjudication_ref"] = "x AQUATIC_PENDING y"
+        with self.subTest(export="records[1].adjudication_ref"), self.assertRaisesRegex(PlanError, "placeholder"):
+            build_plan(e, EXPORT_SHA, manifest(), snap())
+        m = manifest()
+        m["substance_map"]["AQUATIC_PENDING_KEY"] = "synthetic_a"
+        with self.subTest(manifest="substance_map key"), self.assertRaisesRegex(PlanError, "placeholder key"):
+            build_plan(export(), EXPORT_SHA, m, snap())
+
+    def test_draft_status_refused(self):
+        for target in ("manifest", "interchange"):
+            e, m = export(), manifest()
+            (m if target == "manifest" else e)["draft_status"] = "DRAFT_L2_NOT_LOADABLE"
+            with self.subTest(target=target), self.assertRaisesRegex(PlanError, "draft_status"):
+                build_plan(e, EXPORT_SHA, m, snap())
+        for bad in (True, None, {"state": "FINAL"}):
+            m = manifest()
+            m["draft_status"] = bad
+            with self.subTest(non_string=bad), self.assertRaisesRegex(PlanError, "draft_status"):
+                build_plan(export(), EXPORT_SHA, m, snap())
+        # A non-draft status is not itself a refusal (the happy path still plans).
+        e, m = export(), manifest()
+        m["draft_status"] = "FINAL_FROM_AQUATIC_ANSWERS"
+        self.assertTrue(build_plan(e, EXPORT_SHA, m, snap()).measurements)
+
+    def test_duplicate_json_members_refused(self):
+        # json.loads keeps the last duplicate, so a clean duplicate could hide a placeholder or a DRAFT
+        # status from the scan; the strict parser refuses duplicates at any depth (luna C1 R1 P1).
+        for text in ('{"draft_status": "DRAFT_X", "draft_status": "FINAL"}',
+                     '{"catalog_mapping_ref": "AQUATIC_PENDING_X", "catalog_mapping_ref": "CAT-1"}',
+                     '{"dra": {"title": "a", "title": "b"}}', '[{"k": 1, "k": 2}]'):
+            with self.subTest(text=text), self.assertRaisesRegex(PlanError, "duplicate JSON member"):
+                loads_strict(text)
+        with self.assertRaisesRegex(PlanError, "non-standard"):
+            loads_strict('{"number": NaN}')
+        self.assertEqual(loads_strict('{"a": {"b": [1, 2]}}'), {"a": {"b": [1, 2]}})
+
+    def test_cli_parses_inputs_strictly(self):
+        # CLI level: validate mode (no database driver) must refuse a duplicate-member manifest.
+        import json as _json
+        import tempfile
+        import s8_aquatic_load
+        with tempfile.TemporaryDirectory() as td:
+            exp_path = pathlib.Path(td) / "export.json"
+            exp_path.write_text(_json.dumps(export()), encoding="utf-8")
+            good = _json.dumps(manifest())
+            dup = good[:-1] + ', "catalog_mapping_ref": "CAT-1"}'
+            man_path = pathlib.Path(td) / "manifest.json"
+            man_path.write_text(dup, encoding="utf-8")
+            with self.assertRaisesRegex(PlanError, "duplicate JSON member"):
+                s8_aquatic_load.main(["--export", str(exp_path), "--manifest", str(man_path), "--mode", "validate"])
 
     def test_member_hidden_suppression_must_be_live(self):
         with self.assertRaises(PlanError):

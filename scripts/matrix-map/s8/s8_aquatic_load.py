@@ -23,7 +23,8 @@ from decimal import Decimal
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from s8_load_plan import (  # noqa: E402
-    Plan, PlanError, Snapshot, build_plan, canonical_json, sha256_bytes, validate_export, validate_manifest)
+    Plan, PlanError, Snapshot, build_plan, canonical_json, loads_strict, sha256_bytes, validate_export,
+    validate_manifest)
 
 RPC_NAME = "s8_aquatic_load"
 
@@ -285,8 +286,8 @@ def main(argv: list[str] | None = None) -> int:
 
     raw = args.export.read_bytes()
     export_sha = sha256_bytes(raw)
-    export = json.loads(raw)
-    manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+    export = loads_strict(raw)
+    manifest = loads_strict(args.manifest.read_text(encoding="utf-8"))
     validate_manifest(manifest)
     validate_export(export)
     if args.apply and args.mode == "validate":

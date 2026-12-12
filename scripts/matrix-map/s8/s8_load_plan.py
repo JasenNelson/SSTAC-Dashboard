@@ -104,7 +104,63 @@ def _decimal(text: Any, ctx: str) -> Decimal:
 # ------------------------------------------------------------------------------------------
 # Validation of inputs
 # ------------------------------------------------------------------------------------------
+# L2 drafts mark every decision Aquatic (or the catalog owner) has not yet made with a literal
+# AQUATIC_PENDING_* value, and draft files carry a draft_status starting with DRAFT. Presence-only
+# checks would accept those strings as refs, so any such value, anywhere in either input, refuses the
+# whole operation (Leg 1a C1 review P2-1). Keys are scanned as well as values.
+PENDING_MARKER = "AQUATICPENDING"  # compared after dropping case and every non-alphanumeric char
+
+
+def _has_marker(text: str) -> bool:
+    # Unicode-aware: only non-alphanumeric characters are dropped, so a letter such as an accented
+    # E between the two words prevents a match (codex luna C1 R1 P2).
+    return PENDING_MARKER in "".join(ch for ch in text.upper() if ch.isalnum())
+
+
+def _short(text: str) -> str:
+    # Never echo long held source text into an error message.
+    return repr(text if len(text) <= 60 else text[:57] + "...")
+
+
+def _refuse_placeholders(obj: Any, ctx: str) -> None:
+    if isinstance(obj, dict):
+        if "draft_status" in obj:
+            status = obj["draft_status"]
+            if not isinstance(status, str) or status.strip().upper().startswith("DRAFT"):
+                raise PlanError(f"{ctx}: draft_status {_short(str(status))} marks a non-loadable draft")
+        for k, v in obj.items():
+            if isinstance(k, str) and _has_marker(k):
+                raise PlanError(f"{ctx}: unresolved placeholder key {_short(k)}")
+            _refuse_placeholders(v, f"{ctx}.{k}")
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            _refuse_placeholders(v, f"{ctx}[{i}]")
+    elif isinstance(obj, str) and _has_marker(obj):
+        raise PlanError(f"{ctx}: unresolved placeholder value {_short(obj)}")
+
+
+def _no_duplicate_members(pairs: list) -> dict:
+    out: dict = {}
+    for k, v in pairs:
+        if k in out:
+            raise PlanError(f"duplicate JSON member {_short(str(k))}: refused (a later value would hide the first)")
+        out[k] = v
+    return out
+
+
+def _no_nonstandard_constant(name: str) -> Any:
+    raise PlanError(f"non-standard JSON constant {name} refused")
+
+
+def loads_strict(data: "bytes | str") -> Any:
+    """Parse an interchange or manifest. json.loads keeps only the LAST of duplicate object members,
+    which would let a clean duplicate hide a placeholder or a DRAFT status from the scan below
+    (codex luna C1 R1 P1), so duplicates (and NaN/Infinity) are refused instead."""
+    return json.loads(data, object_pairs_hook=_no_duplicate_members, parse_constant=_no_nonstandard_constant)
+
+
 def validate_manifest(m: dict) -> None:
+    _refuse_placeholders(m, "manifest")
     if m.get("schema") != MANIFEST_SCHEMA:
         raise PlanError(f"manifest: schema must be {MANIFEST_SCHEMA}")
     _req(m, "operation_key", "manifest")
@@ -156,6 +212,7 @@ def validate_manifest(m: dict) -> None:
 
 
 def validate_export(e: dict) -> None:
+    _refuse_placeholders(e, "interchange")
     if e.get("schema") != SCHEMA:
         raise PlanError(f"interchange: schema must be {SCHEMA}")
     hold = _req(e, "hold", "interchange")

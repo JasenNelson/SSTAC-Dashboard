@@ -3808,8 +3808,77 @@ Before relying on a local or branch Supabase, compare it with production by cata
 
 ---
 
-**Last Updated:** November 20, 2026 (production Supabase not reproducible from migrations alone)
-**Lesson Count:** 2026-06-08 added 4 (3 HIGH, 1 MEDIUM); 2026-07-13 added 1 (HIGH); 2026-07-21 added 1 (HIGH); 2026-08-05 added 2 (2 HIGH); 2026-08-06 added 1 (HIGH); 2026-08-10 added 1 (HIGH); 2026-10-15 added 1 (MEDIUM); 2026-11-20 added 1 (HIGH); prior totals not re-tallied.
+## 2026-12-11 - A migration file that owns BEGIN/COMMIT needs a byte-exact apply path and a hand-recorded ledger row [HIGH]
+
+### Problem or Discovery
+The S8 release-control migration (`20261208120000`) carries its own `BEGIN;` ... `COMMIT;`. MCP
+`apply_migration` wraps every query in its own transaction, so the file's inner `COMMIT` would end
+that wrapper early; MCP `execute_sql` re-emits the SQL through the tool transport (the v0.9.91 applied record,
+`docs/apply-drafts/MATRIX_PAPER_REVIEW_V0991_APPLIED_RECORD_2026_10_15.md`, shows it decoding
+`\uXXXX` escapes) and records no ledger row; `supabase db push` is unusable because
+the remote ledger holds far fewer rows than `supabase/migrations/` and would replay old files.
+
+### Root Cause or Context
+The repository's migration files and the provider ledger have drifted (see 2026-11-20), and the
+`/supabase` skill documents the session pooler for DATA loads only.
+
+### Solution or Pattern
+- Owner-approved, exact-operation applier through the session pooler as `postgres`: verify file
+  bytes and every bound artifact hash, then `autocommit = True` and ONE `cursor.execute(<file text>)`,
+  which is identical to how the replica harness applied it, so installed function bodies match the
+  reviewed fingerprints.
+- Same session, before the write: `lock_timeout` 5s, `statement_timeout` 120s (per statement on
+  PG13+), `transaction_timeout` 60s (PG17), a session advisory lock against concurrent runs, a
+  read-only preflight with exact expected values, and a READ ONLY runtime smoke of the RPCs.
+- Record the ledger row in a second transaction with the repository version and name
+  (`INSERT ... WHERE NOT EXISTS`, rowcount must be 1). The two writes are not atomic: classify a
+  failure between them as APPLIED_LEDGER_NOT_RECORDED and stop.
+- Publish receipts atomically (temp file + `os.replace`) and write one before the irreversible step,
+  so every exit after it is classified.
+- Treat pooler DDL as a scope departure from the skill and get it accepted explicitly by the owner.
+
+### File References
+- `supabase/migrations/20261208120000_matrix_map_s8_release_control.sql`
+- `docs/MATRIX_OPTIONS_STATUS.md` section 1.6
+
+### Key Takeaway
+Do not let the transport own the transaction of a file that already owns it; apply the exact bytes
+once, and record the ledger row yourself with the repository's version.
+
+---
+
+## 2026-12-11 - Read-only and review tooling traps met while preparing an S8 load [MEDIUM]
+
+### Problem or Discovery
+- psycopg2 opens its own transaction in its default (non-autocommit) mode, so an explicit
+  `BEGIN READ ONLY` afterwards is only a warning: the transaction stays read-write.
+- `matrix_map.sample_events.date_precision` uses `exact` and `undated` (559 / 4178 on 2026-12-11),
+  not `day`; a rule written for `day` silently mis-classified every dated event.
+- A codex review prompt that suggested `type` / `findstr` led to a round in which every command was
+  rejected; the round produced a RED with no evidence (BLIND). Plain
+  `pwsh -NoProfile -Command "Get-Content -LiteralPath ..."` worked. Luna also omitted the literal
+  VERDICT line in one round.
+
+### Root Cause or Context
+Each is a tool default or local vocabulary that differs from the assumption.
+
+### Solution or Pattern
+- Set `conn.autocommit = True` before `BEGIN READ ONLY`, or use `conn.set_session(readonly=True)`.
+- Read the live vocabulary (`SELECT date_precision, count(*) ... GROUP BY 1`) before filtering on it.
+- Do not steer codex toward specific shell commands; count `succeeded in` lines and reject any round
+  with zero successful commands as BLIND, not RED or GREEN.
+
+### File References
+- `docs/GATE_MODE_SOP.md` (review and gate discipline)
+- `docs/MATRIX_OPTIONS_STATUS.md` section 1.6 (the S8 work these traps were met in)
+
+### Key Takeaway
+Verify the tool's default and the data's vocabulary before trusting a guard built on them.
+
+---
+
+**Last Updated:** December 11, 2026 (migration that owns BEGIN/COMMIT; read-only and review tooling traps)
+**Lesson Count:** 2026-06-08 added 4 (3 HIGH, 1 MEDIUM); 2026-07-13 added 1 (HIGH); 2026-07-21 added 1 (HIGH); 2026-08-05 added 2 (2 HIGH); 2026-08-06 added 1 (HIGH); 2026-08-10 added 1 (HIGH); 2026-10-15 added 1 (MEDIUM); 2026-11-20 added 1 (HIGH); 2026-12-11 added 2 (1 HIGH, 1 MEDIUM); prior totals not re-tallied.
 **Security Status:** Phase 2 COMPLETE - All 5 tasks done, 3 critical vulnerabilities fixed, 6 security headers added
 **Refactoring Status:** TWGReviewClient Phase 2 COMPLETE (deployed, enables Phase 3 lazy loading)
 **Maintained By:** Claude Sessions with /update-docs skill
