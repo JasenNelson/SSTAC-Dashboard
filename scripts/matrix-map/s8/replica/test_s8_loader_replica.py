@@ -4,6 +4,7 @@ admin/member visibility through the existing and new RPCs.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import pathlib
 import sys
@@ -19,13 +20,26 @@ from s8_load_plan import PlanError  # noqa: E402
 from test_s8_load_plan import DRA_ID, EXPORT_SHA, export, manifest  # noqa: E402
 
 
-def run(*args, **kwargs):
+# Synthetic overlap re-check (sol R4 P2): non-S8 measurements of synthetic_a. The live result is pinned once in
+# setUpClass, so a later committed overlapping row must make dry-run and apply refuse.
+RECHECK_RAW = json.dumps({"schema": "s8-overlap-recheck/v1", "params": {"k": "synthetic_a"}, "query":
+                          "SELECT jsonb_build_object('non_s8_synthetic_a', (SELECT count(*) FROM matrix_map.measurements m"
+                          " JOIN matrix_map.substances s ON s.id = m.substance_id WHERE s.key = %(k)s"
+                          " AND m.source_occurrence_id IS NULL), 'observed_at', now()::text,"
+                          " 'pg_snapshot', pg_current_snapshot()::text)"}).encode("utf-8")
+PINNED_SUBSTANTIVE: dict = {}
+
+
+def run(conn, export_, export_sha, manifest_, **kwargs):
     # Synthetic manifests pin no real commit; the code-identity pin is unit-tested in test_s8_load_plan.py
     # (including against a real git repository). Stubbed here only, for the duration of one call.
+    manifest_ = dict(manifest_, overlap_recheck_sha256=hashlib.sha256(RECHECK_RAW).hexdigest(),
+                     overlap_substantive_sha256=PINNED_SUBSTANTIVE["sha"])
+    kwargs.setdefault("overlap_recheck_raw", RECHECK_RAW)
     saved = s8_aquatic_load.verify_code_identity
     s8_aquatic_load.verify_code_identity = lambda _sha: None
     try:
-        return _run(*args, **kwargs)
+        return _run(conn, export_, export_sha, manifest_, **kwargs)
     finally:
         s8_aquatic_load.verify_code_identity = saved
 
@@ -42,7 +56,12 @@ class LoaderReplicaTests(unittest.TestCase):
             cur.execute("INSERT INTO matrix_map.substances (key, display_name) VALUES"
                         " ('synthetic_a','Synthetic A ref') ON CONFLICT (key) DO NOTHING")
             cur.execute("INSERT INTO matrix_map.substances (key, display_name) VALUES ('synthetic_b','Synthetic B')")
+            q = json.loads(RECHECK_RAW)
+            cur.execute(q["query"], q["params"])
+            live = {k: v for k, v in cur.fetchone()[0].items() if k not in ("observed_at", "pg_snapshot")}
         conn.close()
+        PINNED_SUBSTANTIVE["sha"] = hashlib.sha256(
+            json.dumps(live, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     def connect(self):
         return rep.REPLICA.connect()
@@ -185,10 +204,13 @@ class LoaderReplicaTests(unittest.TestCase):
                                         "/* AND d.release_control_ref IS NULL */", 1)
             self.assertNotEqual(weakened, original)
             cur.execute(weakened)
+        conn.autocommit = False  # the loader refuses autocommit connections
         try:
-            with self.assertRaises(PlanError):
+            with self.assertRaisesRegex(PlanError, "does not suppress release-controlled DRAs"):
                 run(conn, export(), EXPORT_SHA, manifest())
         finally:
+            conn.rollback()
+            conn.autocommit = True
             with conn.cursor() as cur:
                 cur.execute(original)
             conn.close()
@@ -213,6 +235,54 @@ class LoaderReplicaTests(unittest.TestCase):
         finally:
             holder.rollback()
             holder.close()
+
+    def test_8_overlap_committed_after_dry_run_refuses_apply(self):
+        """sol R4 P2: an overlapping non-S8 row committed between the dry-run and the apply is caught by the
+        pinned re-check inside the apply transaction; nothing is written."""
+        conn = self.connect()
+        plan_sha = run(conn, export(), EXPORT_SHA, manifest())["plan_sha256"]
+        w = self.connect()
+        w.autocommit = True
+        with w.cursor() as cur:
+            cur.execute("INSERT INTO matrix_map.sample_events (id, sample_id, event_date) VALUES"
+                        " ('00000000-0000-4000-8000-0000000000f8','00000000-0000-0000-0000-00000000a001','2009-02-16')")
+            cur.execute("INSERT INTO matrix_map.measurements (sample_event_id, substance_id, medium, value, unit)"
+                        " SELECT '00000000-0000-4000-8000-0000000000f8', id, 'sediment', 0.05, 'mg/kg'"
+                        " FROM matrix_map.substances WHERE key = 'synthetic_a'")   # committed
+        try:
+            before = self.counts()
+            for kw in ({"apply": True, "approved_plan_sha256": plan_sha}, {}):
+                with self.subTest(kw=kw), self.assertRaisesRegex(PlanError, "differs from the dispositioned"):
+                    run(conn, export(), EXPORT_SHA, manifest(), **kw)
+            self.assertEqual(self.counts(), before)
+            # the re-check cannot write: a data-modifying CTE (refused as a subquery, and read-only) or a trailing
+            # statement (a syntax error inside the subquery wrapper) in a pinned file fails, nothing changes
+            evils = [json.dumps({"schema": "s8-overlap-recheck/v1", "params": {}, "query":
+                               "WITH x AS (DELETE FROM matrix_map.measurements WHERE sample_event_id ="
+                               " '00000000-0000-4000-8000-0000000000f8' RETURNING 1)"
+                               " SELECT jsonb_build_object('n', (SELECT count(*) FROM x))"}).encode("utf-8"),
+                     json.dumps({"schema": "s8-overlap-recheck/v1", "params": {}, "query":
+                                 "SELECT jsonb_build_object('n', 1); DELETE FROM matrix_map.measurements WHERE"
+                                 " sample_event_id = '00000000-0000-4000-8000-0000000000f8'; SELECT"
+                                 " jsonb_build_object('n', 1)"}).encode("utf-8")]
+            import psycopg2
+            s8_aquatic_load.verify_code_identity, saved = (lambda _sha: None), s8_aquatic_load.verify_code_identity
+            try:
+                for evil in evils:
+                    m = dict(manifest(), overlap_recheck_sha256=hashlib.sha256(evil).hexdigest(),
+                             overlap_substantive_sha256=PINNED_SUBSTANTIVE["sha"])
+                    with self.subTest(evil=evil[:60]), self.assertRaises(psycopg2.Error):
+                        _run(conn, export(), EXPORT_SHA, m, apply=True, approved_plan_sha256=plan_sha,
+                             overlap_recheck_raw=evil)
+            finally:
+                s8_aquatic_load.verify_code_identity = saved
+            self.assertEqual(self.counts(), before)
+        finally:
+            conn.close()
+            with w.cursor() as cur:
+                cur.execute("DELETE FROM matrix_map.measurements WHERE sample_event_id = '00000000-0000-4000-8000-0000000000f8'")
+                cur.execute("DELETE FROM matrix_map.sample_events WHERE id = '00000000-0000-4000-8000-0000000000f8'")
+            w.close()
 
 
 if __name__ == "__main__":

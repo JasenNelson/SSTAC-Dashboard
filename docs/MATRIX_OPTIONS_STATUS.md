@@ -307,6 +307,12 @@ the C1 preparation review; branch `feat/s8-c1-loader-pending-refusal-20261211`).
 - a manifest pin of a fresh read-only overlap rerun (an earlier overlap screen is not evergreen; the
   loader checks the pin's form, and its freshness is verified by the builder and the write-packet
   review);
+- the overlap query itself, as a separate file pinned by `overlap_recheck_sha256` in the manifest
+  (kept out of the repository). Dry-run and apply re-run it, the apply inside its write transaction
+  after the measurement-table lock and before any insert, in a read-only savepoint. Either refuses
+  unless the result, minus its timestamp and snapshot fields, hashes to the pinned
+  `overlap_substantive_sha256`, so a row committed after the preflight cannot slip in as a duplicate.
+  The loader also refuses an autocommit database connection;
 - the running loader modules to be byte-identical (blob ids computed from the raw bytes) to the
   reviewed commit pinned as `loader_git_sha`, with no extra entry in the loader directory, checked
   before any database read; the per-occurrence bindings are checked for consistency even while load
@@ -318,7 +324,10 @@ file's own header still reads "DRAFT. NOT APPLIED"; that header is historical an
 edited (applied migrations are append-only).
 
 Review record for the committed bytes: Opus Leg 1a GREEN, codex `gpt-5.6-luna` with no findings,
-and the final codex `gpt-5.6-sol` xhigh round GREEN (no verified P0/P1/P2).
+and the final codex `gpt-5.6-sol` xhigh round GREEN (no verified P0/P1/P2). The overlap re-check
+(2026-12-12, follow-up commit on the same branch) has its own review record: Opus Leg 1a GREEN
+(P3s applied), codex `gpt-5.6-luna` with no findings, and the final codex `gpt-5.6-sol` xhigh round
+GREEN (no P0/P1/P2).
 
 Remaining gates, each separately OWNER-GATED and none pre-authorized by merging the branch:
 

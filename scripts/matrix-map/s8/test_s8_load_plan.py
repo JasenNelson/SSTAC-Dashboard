@@ -96,6 +96,7 @@ def manifest(bounds: bool = True) -> dict:
         "substance_map": {"AN-A": "synthetic_a", "AN-B": "synthetic_b"},
         "occurrence_bindings": {"R1": _bind("R1", "synthetic_a"), "R2": _bind("R2", "synthetic_b")},
         "overlap_fresh_snapshot_sha256": "e" * 64, "overlap_substantive_sha256": "f" * 64,
+        "overlap_recheck_sha256": "7" * 64,
     }
 
 
@@ -647,6 +648,7 @@ class BindingTests(unittest.TestCase):
 
     def test_fresh_overlap_and_loader_pins_required(self):
         for key, bad in (("overlap_fresh_snapshot_sha256", None), ("overlap_substantive_sha256", "abc"),
+                         ("overlap_recheck_sha256", None), ("overlap_recheck_sha256", "7" * 63),
                          ("loader_git_sha", "0" * 39), ("loader_git_sha", "G" * 40)):
             m = manifest()
             if bad is None:
@@ -655,6 +657,241 @@ class BindingTests(unittest.TestCase):
                 m[key] = bad
             with self.subTest(key=key, bad=bad), self.assertRaises(PlanError):
                 build_plan(export(), EXPORT_SHA, m, snap())
+
+
+def recheck_file(query: str = "SELECT synthetic_overlap", params: dict | None = None) -> tuple[bytes, str]:
+    import hashlib
+    import json as _json
+    raw = _json.dumps({"schema": "s8-overlap-recheck/v1", "query": query,
+                       "params": params if params is not None else {}}).encode("utf-8")
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+def substantive(result: dict) -> str:
+    import hashlib
+    import json as _json
+    return hashlib.sha256(_json.dumps(result, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+class FakeCursor:
+    """Records SQL; returns `result` for the re-check query (any SQL that is not savepoint/SET plumbing)."""
+
+    def __init__(self, result, log=None, fail=False):
+        self.result, self.log, self.fail = result, (log if log is not None else []), fail
+
+    def execute(self, sql, params=None):
+        self.log.append(sql)
+        if "SELECT synthetic_overlap" in sql and self.fail:
+            raise RuntimeError("query failed")
+
+    def fetchall(self):
+        return self.result
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+class OverlapRecheckTests(unittest.TestCase):
+    """sol R4 P2: the pinned overlap query is re-run inside the write transaction, under the measurements lock."""
+    LIVE = {"leg_b": [], "counts": {"n": 3}, "observed_at": "t1", "pg_snapshot": "s1"}
+
+    def pinned(self, result=None):
+        import s8_aquatic_load
+        raw, sha = recheck_file()
+        m = manifest()
+        m["overlap_recheck_sha256"] = sha
+        m["overlap_substantive_sha256"] = substantive({"leg_b": [], "counts": {"n": 3}})
+        return s8_aquatic_load, raw, m
+
+    def test_match_passes_and_ignores_volatile_keys(self):
+        lo, raw, m = self.pinned()
+        doc = lo.load_overlap_recheck(raw, m)
+        for vol in ({"observed_at": "t2", "pg_snapshot": "s2"}, {}):
+            live = {"leg_b": [], "counts": {"n": 3}, **vol}
+            with self.subTest(vol=vol):
+                self.assertEqual(lo.overlap_recheck(FakeCursor([(live,)]), doc, m), m["overlap_substantive_sha256"])
+
+    def test_drift_refuses(self):
+        lo, raw, m = self.pinned()
+        doc = lo.load_overlap_recheck(raw, m)
+        for live in ({**self.LIVE, "counts": {"n": 4}}, {**self.LIVE, "leg_b": [{"id": 1}]},
+                     {**self.LIVE, "role": "other"}):
+            with self.subTest(live=live), self.assertRaisesRegex(PlanError, "differs from the dispositioned"):
+                lo.overlap_recheck(FakeCursor([(live,)]), doc, m)
+
+    def test_result_shape_refused(self):
+        lo, raw, m = self.pinned()
+        doc = lo.load_overlap_recheck(raw, m)
+        for rows in ([], [(self.LIVE,), (self.LIVE,)], [("text",)], [(self.LIVE, 1)], [(None,)]):
+            with self.subTest(rows=rows), self.assertRaisesRegex(PlanError, "exactly one JSON object"):
+                lo.overlap_recheck(FakeCursor(rows), doc, m)
+
+    def test_query_runs_in_read_only_savepoint_rolled_back_even_on_error(self):
+        lo, raw, m = self.pinned()
+        doc = lo.load_overlap_recheck(raw, m)
+        for fail in (False, True):
+            log = []
+            cur = FakeCursor([(self.LIVE,)], log, fail=fail)
+            with self.subTest(fail=fail):
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError, "query failed"):
+                        lo.overlap_recheck(cur, doc, m)
+                else:
+                    lo.overlap_recheck(cur, doc, m)
+                self.assertEqual(log, ["SAVEPOINT s8_overlap_recheck", "SET LOCAL transaction_read_only = on",
+                                       "SELECT q.r FROM (SELECT synthetic_overlap\n) AS q(r)",
+                                       "ROLLBACK TO SAVEPOINT s8_overlap_recheck",
+                                       "RELEASE SAVEPOINT s8_overlap_recheck"])
+
+    def test_file_pin_and_shape(self):
+        import json as _json
+        lo, raw, m = self.pinned()
+        with self.assertRaisesRegex(PlanError, "does not match manifest.overlap_recheck_sha256"):
+            lo.load_overlap_recheck(raw + b" ", m)
+        bad = [{"schema": "s8-overlap-recheck/v2", "query": "SELECT 1", "params": {}},
+               {"schema": "s8-overlap-recheck/v1", "query": "  ", "params": {}},
+               {"schema": "s8-overlap-recheck/v1", "query": "SELECT 1", "params": []},
+               {"schema": "s8-overlap-recheck/v1", "query": "SELECT 1", "params": {}, "extra": 1},
+               {"schema": "s8-overlap-recheck/v1", "query": "SELECT 1"}]
+        for doc in bad:
+            b = _json.dumps(doc).encode()
+            m2 = dict(m, overlap_recheck_sha256=__import__("hashlib").sha256(b).hexdigest())
+            with self.subTest(doc=doc), self.assertRaisesRegex(PlanError, "must be"):
+                lo.load_overlap_recheck(b, m2)
+        dup = b'{"schema": "s8-overlap-recheck/v1", "query": "SELECT 1", "query": "SELECT 2", "params": {}}'
+        with self.assertRaises(PlanError):
+            lo.load_overlap_recheck(dup, dict(m, overlap_recheck_sha256=__import__("hashlib").sha256(dup).hexdigest()))
+
+    def _run_stubbed(self, live, apply=True, raw=None, m=None):
+        """run() with identity, snapshot, planner and writer stubbed; returns (sql log, calls, error)."""
+        lo, raw0, m0 = self.pinned()
+        raw, m = raw if raw is not None else raw0, m if m is not None else m0
+        log, calls = [], []
+
+        class Conn:
+            autocommit = False
+
+            def cursor(self):
+                return FakeCursor([(live,)], log)
+
+            def set_session(self, **kw):
+                calls.append(("set_session", kw))
+
+            def commit(self):
+                calls.append("commit")
+
+            def rollback(self):
+                calls.append("rollback")
+
+        class StubPlan:
+            def sha256(self):
+                return "a" * 64
+
+        def fake_snapshot(cur, manifest, ns, lock=False):
+            log.append("READ_SNAPSHOT")
+
+        def fake_apply(*a, **kw):
+            log.append("APPLY_PLAN")
+            calls.append(("apply_plan", kw))
+            raise RuntimeError("stop after apply_plan")
+        saved = (lo.verify_code_identity, lo.read_snapshot, lo.build_plan, lo.apply_plan)
+        lo.verify_code_identity = lambda _sha: None
+        lo.read_snapshot, lo.build_plan, lo.apply_plan = fake_snapshot, (lambda *a, **k: StubPlan()), fake_apply
+        err = None
+        try:
+            lo.run(Conn(), export(), EXPORT_SHA, m, apply=apply, approved_plan_sha256="a" * 64,
+                   overlap_recheck_raw=raw)
+        except Exception as exc:  # noqa: BLE001 - the test inspects which refusal happened
+            err = exc
+        finally:
+            lo.verify_code_identity, lo.read_snapshot, lo.build_plan, lo.apply_plan = saved
+        return log, calls, err
+
+    def test_apply_rechecks_under_lock_before_any_write(self):
+        log, calls, err = self._run_stubbed(self.LIVE)
+        self.assertEqual(str(err), "stop after apply_plan")
+        self.assertEqual(log[0], "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")  # first statement of apply
+        lock = next(i for i, q in enumerate(log) if q.startswith("LOCK TABLE matrix_map.measurements"))
+        query = next(i for i, q in enumerate(log) if "SELECT synthetic_overlap" in q)
+        self.assertLess(lock, query)
+        self.assertLess(query, log.index("READ_SNAPSHOT"))
+        self.assertLess(query, log.index("APPLY_PLAN"))
+        self.assertEqual(calls[-1], "rollback")
+        self.assertTrue(calls[0][1]["overlap_substantive_sha256"])
+
+    def test_apply_drift_never_reaches_insert(self):
+        log, calls, err = self._run_stubbed({**self.LIVE, "counts": {"n": 4}})
+        self.assertIsInstance(err, PlanError)
+        self.assertNotIn("APPLY_PLAN", log)
+        self.assertNotIn("READ_SNAPSHOT", log)
+        self.assertNotIn("commit", calls)
+        self.assertEqual(calls[-1], "rollback")
+
+    def test_dry_run_also_rechecks(self):
+        log, calls, err = self._run_stubbed({**self.LIVE, "counts": {"n": 4}}, apply=False)
+        self.assertIsInstance(err, PlanError)
+        self.assertTrue(any("SELECT synthetic_overlap" in q for q in log))
+        self.assertNotIn("READ_SNAPSHOT", log)
+
+    def test_autocommit_connection_refused_before_any_sql(self):
+        lo, raw, m = self.pinned()
+
+        class AutoConn:
+            autocommit = True
+
+            def cursor(self):
+                raise AssertionError("no SQL may run on an autocommit connection")
+        saved = lo.verify_code_identity
+        lo.verify_code_identity = lambda _sha: None
+        try:
+            for apply in (False, True):
+                with self.subTest(apply=apply), self.assertRaisesRegex(PlanError, "autocommit off"):
+                    lo.run(AutoConn(), export(), EXPORT_SHA, m, apply=apply, approved_plan_sha256="a" * 64,
+                           overlap_recheck_raw=raw)
+        finally:
+            lo.verify_code_identity = saved
+
+    def test_missing_or_unpinned_file_refused_before_database(self):
+        lo, raw, m = self.pinned()
+        saved = lo.verify_code_identity
+        lo.verify_code_identity = lambda _sha: None
+        try:
+            for apply in (False, True):
+                for bad in (None, raw + b"\n"):
+                    with self.subTest(apply=apply, bad=bad), self.assertRaises(PlanError):
+                        lo.run(None, export(), EXPORT_SHA, m, apply=apply, approved_plan_sha256="a" * 64,
+                               overlap_recheck_raw=bad)
+        finally:
+            lo.verify_code_identity = saved
+
+    def test_cli_requires_pinned_file_before_credentials(self):
+        import json as _json
+        import os
+        import tempfile
+        lo, raw, m = self.pinned()
+        m["export_sha256"] = EXPORT_SHA
+        saved_id = lo.verify_code_identity
+        lo.verify_code_identity = lambda _sha: None
+        saved = os.environ.pop("DATABASE_URL", None)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                ep, mp, rp = (pathlib.Path(td) / n for n in ("e.json", "m.json", "r.json"))
+                ep.write_text(_json.dumps(export()), encoding="utf-8")
+                mp.write_text(_json.dumps(m), encoding="utf-8")
+                rp.write_bytes(raw + b" ")
+                base = ["--export", str(ep), "--manifest", str(mp), "--mode", "dry-run"]
+                self.assertEqual(lo.main(base), 2)  # no --overlap-recheck
+                with self.assertRaisesRegex(PlanError, "overlap_recheck_sha256"):
+                    lo.main(base + ["--overlap-recheck", str(rp)])
+                rp.write_bytes(raw)
+                self.assertEqual(lo.main(base + ["--overlap-recheck", str(rp)]), 2)  # reaches DATABASE_URL check
+        finally:
+            lo.verify_code_identity = saved_id
+            if saved is not None:
+                os.environ["DATABASE_URL"] = saved
 
 
 class CodeIdentityTests(unittest.TestCase):

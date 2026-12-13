@@ -222,7 +222,8 @@ def validate_manifest(m: dict) -> None:
             raise PlanError(f"manifest: occurrence_bindings[{_short(str(occ_id))}].decision_sha256 must be 64 lowercase hex")
     # A prior overlap screen is not evergreen (Aquatic C1 review PCB_R5): every manifest pins the fresh
     # read-only rerun it was built against, so the plan hash binds it.
-    for k in ("overlap_fresh_snapshot_sha256", "overlap_substantive_sha256"):
+    # overlap_recheck_sha256 pins the exact query file the loader re-runs inside the write transaction.
+    for k in ("overlap_fresh_snapshot_sha256", "overlap_substantive_sha256", "overlap_recheck_sha256"):
         if not HEX64.match(str(_req(m, k, "manifest"))):
             raise PlanError(f"manifest: {k} must be 64 lowercase hex (fresh read-only overlap rerun)")
     if not re.match(r"^[0-9a-f]{40}\Z", str(_req(m, "loader_git_sha", "manifest"))):
