@@ -26,7 +26,10 @@ section 3.6 carries its own dates (2026-11-20 scope and ledger facts; 2026-11-22
 activation and smoke record) and is not a claim that the earlier baseline sections were reverified
 then. Section 1.6, the re-derived migration figure and forward-consequence paragraph in section
 1.4, and item 5 of sections 7.1 and 8.2 carry their own 2026-12-09 date (S8 admin-only staging
-branch), updated 2026-12-11 for the production application of that migration (section 1.6), and
+branch), updated 2026-12-11 for the production application of that migration (section 1.6) and
+2026-12-12 for the Total PCB owner routing convention and loader hardening (section 1.6, and item 5
+of sections 7.1 and 8.2), and 2026-12-13 for the first held S8 load (one canary record) and the
+active full-dataset mission (section 1.6, and item 5 of sections 7.1 and 8.2), and
 likewise do not reverify the baseline.
 **Supersedes for CURRENT status:** the dated Matrix Options status snapshots listed in section 6.
 
@@ -225,9 +228,11 @@ is authorized.
 
 Historical R16-R20 artifacts remain evidence for their own bounded runs, not production authority.
 
-### 1.6 S8 admin-only staging release control -- APPLIED 2026-12-11, NO S8 DATA (first written 2026-12-09)
+### 1.6 S8 admin-only staging release control -- APPLIED 2026-12-11; ONE HELD CANARY RECORD LOADED 2026-12-13; S8 NOT COMPLETE (first written 2026-12-09)
 
-Branch `feat/s8-admin-staging-20261208` prepares, but does NOT perform, admin-only staging of the
+(The first held load, C1, was later performed on 2026-12-13 from branch `feat/s8-c1-final-prep-20261212`;
+see "Held canary load" below.) Branch `feat/s8-admin-staging-20261208` prepares, but does NOT perform,
+admin-only staging of the
 Aquatic S8 cohort inside the EXISTING Database surfaces (the Matrix Options Interactive Map tab and
 the standalone map). It adds no new page, view or mode.
 
@@ -272,30 +277,98 @@ created and revoked; no application write) was owner-classified FUNCTIONAL_GREEN
 harness assertion: the new release-aware RPCs answer 200, no S8 UI renders, and database counts
 were identical before and after.
 
-What has NOT happened: no S8 row has been loaded; no catalog entry, grant, release registration,
-publication or hold change has been made.
+Held canary load (2026-12-13, owner-approved exact write under the Supabase write gate): the single
+candidate C1 (one Total PCB point) was loaded ONCE, held, through the reviewed loader at commit `20b5e7bd` of branch `feat/s8-c1-final-prep-20261212`
+(PR #839, unmerged at load time). The write packet's review receipt is GREEN: Opus Leg 1a and Leg 1b
+and codex `gpt-5.6-luna` rounds on earlier packet revisions, and the final codex `gpt-5.6-sol` xhigh
+round on the executed packet bytes. Three disclosed residuals were accepted at P3: a parent-table
+update race (detectable by the postflight write-counter check, which passed); the overlap query had
+not been exercised inside a locked write transaction beforehand (cost or timeout risk only; it fails
+safe); and a compensation sentinel could stay claimed if its helper exited (compensation was not run). The load created one new
+release-controlled, non-public DRA (statistics mode S3, consumer hold and basis caveat set, no site)
+with one unlocated sample, one event and one measurement plus its audit row; readback matched. The
+fresh preflight and the matrix_map write counter matched before the write. Postflight was GREEN:
+every decisive field matched the packet; the tested admin account sees the one unlocated record
+(matrix_admin passes the same visibility gate by design but was not separately tested); for the
+tested member account the read RPCs and direct reads of the DRA, sample and measurement tables
+returned nothing of it, and the member hidden sample/DRA counts did not change (held DRAs stay
+suppressed); no other session held a matrix_map write lock, and the write counters moved by exactly
+the five own inserts. The pre-approved compensation (soft delete) was not needed and was not run.
+A signed-in check of the record in the Database UI has NOT been run (separate owner gate).
 
-Load readiness (2026-12-11): the smallest exact held candidate ("C1") is a single Total PCB point
-from the Aquatic S8 evidence. It is NOT loadable and no load is authorized: the Aquatic C1 evidence
-response keeps load permission false, and the catalog mapping is NOT_ESTABLISHED because two live
-catalog keys (`total_pcb`, `total_pcbs`) are both label-compatible and no tracked code or document
-defines Total PCB or routes it to one of them (both keys are mechanical slugs of differing source
-labels from the BN-RRM ETL, whose `alias_overrides` is empty and which never merges keys; the
-Matrix Options PCB key-consolidation brief concerns a different catalog and awaits an owner
-ruling). Resolving that is a catalog decision, not an inference from labels, counts or units. The
-loader now refuses any unresolved `AQUATIC_PENDING` placeholder or draft status (finding P2-1 of
-the C1 preparation review; branch `feat/s8-c1-loader-pending-refusal-20261211`). The migration
+What has NOT happened: no catalog entry, grant, release registration, publication, member
+exposure or subsequent hold change has occurred (the load created the DRA with its hold set); no other
+S8 record has been loaded.
+
+Full-dataset mission (ACTIVE since 2026-12-13; the C1 load is a canary, NOT completion): the goal is
+that ALL 374 retained S8 table positions are truthfully represented through the existing Database
+backend and frontend, verified end to end and ready for owner review. Accounting at 2026-12-13:
+represented 1, pending 373, against the 374 retained positions counted in Aquatic's authenticated
+remaining-cohort record of 2026-12-13 (private lane evidence; the per-category breakdown stays there). Each
+further load is its own exact owner-approved write under the S8 plan's representation rules: nothing
+is stored as anything other than what the source prints, and new catalog rows are owner and Aquatic
+gated.
+
+Load readiness (2026-12-11, updated 2026-12-12; SUPERSEDED for C1 on 2026-12-13, see the held canary
+load above): the smallest exact held candidate ("C1") is a single Total PCB point from the Aquatic S8
+evidence. At that time it was not loadable: Aquatic load permission (C1-Q6) was then false; Aquatic
+later granted evidence-side load permission for that exact record and the exact reviewed candidate
+bytes in its C1-Q6 R2 response (not a write authorization; the write was separately owner-approved). On 2026-12-11 the catalog mapping was
+NOT_ESTABLISHED: two live catalog keys (`total_pcb`, `total_pcbs`) are both label-compatible, no
+tracked code or document defines Total PCB or routes it to one of them, and both keys are mechanical
+slugs of differing source labels from the BN-RRM ETL, whose `alias_overrides` is empty and which
+never merges keys. On 2026-12-12 Aquatic recorded an owner-selected routing CONVENTION for held S8
+reported Total PCB (relayed through HQ; the exact choice time is not established): route it to the
+existing key `total_pcbs`, as AQ-S8-TOTAL-PCB-OWNER-ROUTING-20261212 (SHA256 931fbbf6...). It is
+routing only: no synonymy with `total_pcb`, no method equivalence, comparability or background
+eligibility, no recalculation (the summation basis is not established in retained evidence), no
+catalog-wide canonical status and no change to `total_pcb`. It applies prospectively and does not extend silently: every occurrence needs
+its own exact binding. No catalog row changed. Correction: the 2026-12-11 text said the Matrix
+Options PCB key-consolidation brief "awaits an owner ruling". That was stale. The brief concerns the
+Matrix Options library catalog, not `matrix_map`; it was ruled 2026-07-13 to 2026-07-16 (D3 row of
+the catalog owner-decision register, section 8.1), with the cosmetic Total-PCBs re-key deferred
+behind QP and exact-write gates. It is context only and grants no `matrix_map` identity.
+
+The loader refuses any unresolved `AQUATIC_PENDING` placeholder or draft status (finding P2-1 of
+the C1 preparation review; branch `feat/s8-c1-loader-pending-refusal-20261211`). Since 2026-12-12
+(branch `feat/s8-c1-final-prep-20261212`) it also requires:
+
+- a per-occurrence catalog binding (mapping reference, decision SHA256, route key equal to the
+  substance map key, qualification text), written into each loaded row's notes, so the routing
+  decision stays resolvable from the stored row; an occurrence without a binding is rejected;
+- a non-blank reference (form checked) whenever the interchange grants load permission, naming the
+  Aquatic disposition that grants it;
+- a manifest pin of a fresh read-only overlap rerun (an earlier overlap screen is not evergreen; the
+  loader checks the pin's form, and its freshness is verified by the builder and the write-packet
+  review);
+- the overlap query itself, as a separate file pinned by `overlap_recheck_sha256` in the manifest
+  (kept out of the repository). Dry-run and apply re-run it, the apply inside its write transaction
+  after the measurement-table lock and before any insert, in a read-only savepoint. Either refuses
+  unless the result, minus its timestamp and snapshot fields, hashes to the pinned
+  `overlap_substantive_sha256`, so a row committed after the preflight cannot slip in as a duplicate.
+  The loader also refuses an autocommit database connection;
+- the running loader modules to be byte-identical (blob ids computed from the raw bytes) to the
+  reviewed commit pinned as `loader_git_sha`, with no extra entry in the loader directory, checked
+  before any database read; the per-occurrence bindings are checked for consistency even while load
+  permission is withheld, and in the offline validate mode.
+
+A dry-run still refuses while load permission is withheld; there is no preview mode that plans
+around that guard. The migration
 file's own header still reads "DRAFT. NOT APPLIED"; that header is historical and the file is not
 edited (applied migrations are append-only).
 
 Review record for the committed bytes: Opus Leg 1a GREEN, codex `gpt-5.6-luna` with no findings,
-and the final codex `gpt-5.6-sol` xhigh round GREEN (no verified P0/P1/P2).
+and the final codex `gpt-5.6-sol` xhigh round GREEN (no verified P0/P1/P2). The overlap re-check
+(2026-12-12, follow-up commit on the same branch) has its own review record: Opus Leg 1a GREEN
+(P3s applied), codex `gpt-5.6-luna` with no findings, and the final codex `gpt-5.6-sol` xhigh round
+GREEN (no P0/P1/P2).
 
 Remaining gates, each separately OWNER-GATED and none pre-authorized by merging the branch:
 
 1. DONE 2026-12-11: applying the migration under the Supabase write gate (exact bytes, codex
    GREEN on the exact operation, explicit owner approval; MCP `apply_migration` not used).
-2. Any S8 load, which also needs the Aquatic deliverables: a hash-pinned HELD staging interchange
+2. Any S8 load (the first, C1, DONE 2026-12-13; every further load is its own gate), which also
+   needs the Aquatic deliverables: a hash-pinned HELD staging interchange
    (explicitly not a consumer-release typed export),
    station-identity and overlap adjudication, document provenance, bound semantics, a catalog
    mapping, statistics and release dispositions, load permission, and an issued release-control
@@ -885,9 +958,13 @@ Grouped as requested. Items marked OWNER-GATED are decisions, not tasks this lan
    gate. Candidate creation, lifecycle Refresh Candidate, publish, and unpublish remain distinct
    actions and must not be combined or pre-authorized.
 4. R20/R20-C1 is frozen and is not a production prerequisite or a future live gate (section 1.5).
-5. S8 release control (section 1.6, dated 2026-12-09; migration applied 2026-12-11): any S8 load,
+5. S8 release control (section 1.6, dated 2026-12-09; migration applied 2026-12-11; first held load
+   2026-12-13): any S8 load,
    registering a member release, and any publication are separate OWNER-GATED steps. The first load
-   (candidate C1) is blocked on the Total PCB catalog mapping and on Aquatic load permission.
+   (candidate C1, one record, Total PCB routed to `total_pcbs` by owner convention) was loaded, held, on
+   2026-12-13 (visible to the tested admin account; matrix_admin passes the same gate by design but was
+   not separately tested; the tested member account did not see it). 373 of 374 positions remain pending; each further load
+   needs Aquatic permission for its exact records and its own exact owner approval.
 
 ### 7.2 Catalog
 
@@ -1040,10 +1117,13 @@ are re-confirmed. Provenance is stated per item.
 4. **Whether the historical TOP50 "inhalation parked" Tier 7 ranking should be formally retired**
    in the THREE dated files that actually carry it (named and verified in section 6), or left as a
    historical record. The later TOP50 documents do not carry it and are not affected.
-5. **S8 release control (dated 2026-12-09; migration applied 2026-12-11).** Any S8 load,
-   registering a member release, and publication are separate owner gates; the Total PCB catalog
-   key decision (`total_pcb` vs `total_pcbs`, or a documented synonym designation) is an open owner /
-   catalog decision that blocks the first load; see sections 1.6 and 7.1 item 5.
+5. **S8 release control (dated 2026-12-09; migration applied 2026-12-11; Total PCB routing
+   2026-12-12; first held load 2026-12-13).** Any S8 load,
+   registering a member release, and publication are separate owner gates. The Total PCB mapping
+   for held S8 records was settled 2026-12-12 as an owner routing convention to `total_pcbs`:
+   routing only, never a synonym designation, and each occurrence is bound separately. The first
+   held load (one canary record) was made 2026-12-13; the full-dataset mission (374 positions) is
+   active and NOT complete; see sections 1.6 and 7.1 item 5.
 
 ---
 
