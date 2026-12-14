@@ -14,6 +14,7 @@ import { tCritical } from './inverse-t';
 import type { MatrixMapMeasurementRow } from '@/stores/matrix-map/measurementStore';
 import type { MatrixMapFilterState } from '@/stores/matrix-map/filterStore';
 import { filterMeasurementRows } from './filter-measurements';
+import { SourcePositionInStatsError, carriesSourcePosition } from './coverage';
 import { prouclDistChoose, normalInverse, estimateGammaMle } from './gof';
 import type { GofResults } from './gof';
 import { recommendUcl } from './recommend-ucl';
@@ -268,6 +269,11 @@ function parseValue(raw: number | string | null): ParseResult {
 
 export function computeSelectionStats(input: StatsInput): StatsResult {
   const { rows, filterState, censoredMethod = 'KM', excludedDraIds } = input;
+  // N1: a source position (coverage record) is not a measurement; a source "NA" has no value at all.
+  // Refuse the whole computation instead of letting such a row land in a bucket.
+  if (rows.some((row) => carriesSourcePosition(row))) {
+    throw new SourcePositionInStatsError();
+  }
   const displayed = filterMeasurementRows(rows, filterState);
   // S8: drop S3 rows from the statistics population only (NOT from filterMeasurementRows,
   // which also drives the table and the map filter).

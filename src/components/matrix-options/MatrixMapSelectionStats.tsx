@@ -15,6 +15,7 @@ import type { MatrixMapFilterState } from '@/stores/matrix-map/filterStore';
 import { bootstrapUcls } from '@/lib/matrix-map/bootstrap';
 import type { BootstrapResults } from '@/lib/matrix-map/bootstrap';
 import { S3_EXCLUSION_REASON } from '@/lib/matrix-map/s8-release';
+import { SourcePositionInStatsError } from '@/lib/matrix-map/coverage';
 
 // ---------------------------------------------------------------------------
 // Props
@@ -50,9 +51,20 @@ export function MatrixMapSelectionStats({
   const [calculatingKeys, setCalculatingKeys] = useState<Record<string, boolean>>({});
   const [failedKeys, setFailedKeys] = useState<Record<string, boolean>>({});
 
-  const result = useMemo(() => {
-    if (!ready || isLoading) return null;
-    return computeSelectionStats({ rows, filterState, censoredMethod, excludedDraIds });
+  // N1: computeSelectionStats refuses a row that carries a source position (not a measurement);
+  // that is shown as "Statistics unavailable", never as a number.
+  const { result, statsUnavailable } = useMemo(() => {
+    if (!ready || isLoading) return { result: null, statsUnavailable: false };
+    try {
+      return {
+        result: computeSelectionStats({ rows, filterState, censoredMethod, excludedDraIds }),
+        statsUnavailable: false,
+      };
+    } catch (err) {
+      // Only the source-position guard degrades to "unavailable"; any other bug surfaces.
+      if (err instanceof SourcePositionInStatsError) return { result: null, statsUnavailable: true };
+      throw err;
+    }
   }, [rows, filterState, isLoading, ready, censoredMethod, excludedDraIds]);
 
 
@@ -163,6 +175,19 @@ export function MatrixMapSelectionStats({
       >
         <p className="text-xs text-amber-900 dark:text-amber-100 leading-relaxed">
           {errorMessage}
+        </p>
+      </div>
+    );
+  }
+
+  if (statsUnavailable) {
+    return (
+      <div
+        data-testid="matrix-map-stats-unavailable"
+        className="rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-4"
+      >
+        <p className="text-xs text-amber-900 dark:text-amber-100 leading-relaxed">
+          Statistics unavailable
         </p>
       </div>
     );

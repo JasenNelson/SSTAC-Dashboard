@@ -28,8 +28,8 @@ then. Section 1.6, the re-derived migration figure and forward-consequence parag
 1.4, and item 5 of sections 7.1 and 8.2 carry their own 2026-12-09 date (S8 admin-only staging
 branch), updated 2026-12-11 for the production application of that migration (section 1.6) and
 2026-12-12 for the Total PCB owner routing convention and loader hardening (section 1.6, and item 5
-of sections 7.1 and 8.2), and 2026-12-13 for the first held S8 load (one canary record) and the
-active full-dataset mission (section 1.6, and item 5 of sections 7.1 and 8.2), and
+of sections 7.1 and 8.2), and 2026-12-13 for the first held S8 load (one canary record), the
+active full-dataset mission and the N1 source-position coverage design (not applied) (section 1.6, and item 5 of sections 7.1 and 8.2), and
 likewise do not reverify the baseline.
 **Supersedes for CURRENT status:** the dated Matrix Options status snapshots listed in section 6.
 
@@ -308,6 +308,25 @@ remaining-cohort record of 2026-12-13 (private lane evidence; the per-category b
 further load is its own exact owner-approved write under the S8 plan's representation rules: nothing
 is stored as anything other than what the source prints, and new catalog rows are owner and Aquatic
 gated.
+
+Source-position coverage (N1; branch `feat/s8-n1-coverage-20261213`; code and a DRAFT migration, NOT applied, no data):
+table positions that are not numeric measurements (printed not-analyzed cells, and printed less-than values whose
+detection-limit meaning is not established) get a separate, non-measurement store. The new append-only migration
+`supabase/migrations/20261214120000_matrix_map_s8_source_positions.sql` adds `matrix_map.source_positions`: one row per
+recorded source position of a release-controlled DRA (MEASURED, linked to its measurement; NOT_ANALYZED, with the
+verbatim printed text and no value; PRINTED_LESS_THAN, with the printed threshold, never a detection limit). It has no
+value, detection-limit, qualifier or censoring column, is readable only through a new release-aware RPC
+(`fetch_coverage_with_release_state`, same visibility as the other S8 read RPCs, server-side filters, bounded pages),
+and is bound into the release content hash and the publication guard; DRAs without positions keep byte-identical hashes.
+Guards keep S8 measurements, their source positions and their parents consistent (deferred linkage checks, no
+reparenting, no publication of a release-controlled DRA whose S8 measurements lack their positions). In the existing
+Database right panel a `Measurements` / `Coverage` switch shows, for the selected samples, each recorded position as
+"Measured", "Not analyzed (source NA)" or "Printed less-than (detection-limit meaning not established)", with status and
+analyte-column filters and an admin-only coverage CSV; positions never enter the measurement table, its filters, its CSV or
+the statistics. The switch is not rendered while the RPC does not exist (before the migration is applied). The S8 loader
+writes positions only with Aquatic permission references per kind, writes a MEASURED position for every S8 measurement,
+and locks every table its overlap re-check reads. Applying the migration is a separate owner-approved Supabase write;
+after it, the earlier loader commit can no longer write S8 measurements.
 
 Load readiness (2026-12-11, updated 2026-12-12; SUPERSEDED for C1 on 2026-12-13, see the held canary
 load above): the smallest exact held candidate ("C1") is a single Total PCB point from the Aquatic S8
