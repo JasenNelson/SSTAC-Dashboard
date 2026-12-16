@@ -1777,6 +1777,279 @@ class CodeIdentityTests(unittest.TestCase):
                 s8_aquatic_load.verify_code_identity(sha, loader_dir=sub)
 
 
+# ------------------------------------------------------------------------------------------------------------
+# Location correction (the Aquatic location-evidence correction shape; synthetic values only).
+LOC_NOTE = "Approximate synthetic site centroid; not a surveyed station location."
+LOC_LNG, LOC_LAT = -123.5, 49.25
+
+
+def loc_doc(**over) -> dict:
+    b = {"station_key": "ST-1", "station_label": "Synthetic 1", "event_key": "EV-1", "sample_label": "S-1",
+         "source_site_id": 5, "coordinate_state": "located", "geometry_wkt": f"POINT({LOC_LNG!r} {LOC_LAT!r})",
+         "coordinates": [LOC_LNG, LOC_LAT], "srid": 4326, "coordinate_quality_tier": "medium",
+         "coordinate_source": "bc_csr_centroid", "location_kind": "APPROXIMATE_SITE_CENTROID",
+         "provenance_note": LOC_NOTE}
+    doc = {"schema": "aquatic-s8-location-evidence-correction-v1", "id": "AQ-LOC-1", "reference": "AQ-LOC-1:SYN",
+           "verdict": "SUPPORTED_RETAINED_REGISTRY_SITE_CENTROID_BINDING",
+           "dra": {"id": DRA_ID, "evidence_supported": True, "site_id": 5}, "source_document": {"sha256": NS},
+           "station_count": 1, "station_bindings": [b]}
+    doc.update(over)
+    return doc
+
+
+def loc_raw(doc: dict | None = None) -> bytes:
+    import json as _json
+    return _json.dumps(doc if doc is not None else loc_doc(), sort_keys=True).encode("ascii")
+
+
+def pinned_manifest(raw: bytes, ref: str = "AQ-LOC-1:SYN") -> dict:
+    import hashlib
+    m = manifest()
+    m["location_correction"] = {"sha256": hashlib.sha256(raw).hexdigest(), "ref": ref}
+    return m
+
+
+CORRECTED = {"coordinate_state": "located", "coordinate_source": "bc_csr_centroid", "coordinate_quality_tier": "medium",
+             "source_site_id": 5, "longitude": LOC_LNG, "latitude": LOC_LAT, "notes": LOC_NOTE}
+
+
+def replay_state(corrected: bool, full_unlocated: bool = True) -> dict:
+    """The live state after a first load of the synthetic cohort (ST-1 / EV-1 / R1 / R2), with ST-1 either still
+    unlocated (every location column NULL) or in the corrected state the correction write produces."""
+    st = loaded_state(build_plan(export(), EXPORT_SHA, manifest(), snap()))
+    row = st["existing_station_keys"][f"{NS}:ST-1"]
+    row.update(coordinate_source="not_located", classification="unknown", classification_source="data_unknown",
+               classification_rationale="not established in S8 evidence", classification_confidence=None,
+               bnrrm_station_id=None, public=False)
+    if full_unlocated:
+        row.update({k: None for k in ("coordinate_quality_tier", "source_site_id", "longitude", "latitude", "notes")})
+    if corrected:
+        row.update(CORRECTED)
+    return st
+
+
+class LocationCorrectionTests(unittest.TestCase):
+    """The corrected located state is durable only through a hash-pinned correction; the loader never writes it."""
+
+    def test_replay_after_correction_matches_with_the_pinned_file(self):
+        raw = loc_raw()
+        p = build_plan(export(), EXPORT_SHA, pinned_manifest(raw), snap(**replay_state(corrected=True)),
+                       location_correction_raw=raw)
+        c = p.counts()
+        self.assertEqual((c["samples_insert"], c["events_insert"], c["measurements_insert"], c["pre_existing_matched"]),
+                         (0, 0, 0, 2))
+        self.assertEqual((c["positions_insert"], c["positions_matched"]), (0, 2))
+        import hashlib
+        self.assertEqual(p.inputs["location_correction_sha256"], hashlib.sha256(raw).hexdigest())
+
+    def test_no_pin_keeps_the_plan_inputs_unchanged(self):
+        p = build_plan(export(), EXPORT_SHA, manifest(), snap(**replay_state(corrected=False)))
+        self.assertNotIn("location_correction_sha256", p.inputs)
+        self.assertEqual(p.counts()["pre_existing_matched"], 2)
+
+    def test_replay_before_the_correction_refuses_never_fixes(self):
+        raw = loc_raw()
+        with self.assertRaisesRegex(PlanError, "not in the corrected state; the correction write is its only writer"):
+            build_plan(export(), EXPORT_SHA, pinned_manifest(raw), snap(**replay_state(corrected=False)),
+                       location_correction_raw=raw)
+
+    def test_stale_manifest_after_the_correction_refuses(self):
+        with self.assertRaisesRegex(PlanError, "exists with different identity"):
+            build_plan(export(), EXPORT_SHA, manifest(), snap(**replay_state(corrected=True)))
+
+    def test_each_corrected_field_is_checked_two_sided(self):
+        raw = loc_raw()
+        build_plan(export(), EXPORT_SHA, pinned_manifest(raw), snap(**replay_state(corrected=True)),
+                   location_correction_raw=raw)  # control: the exact corrected row passes
+        wrong = {"coordinate_state": "unlocated", "coordinate_source": "surveyed", "coordinate_quality_tier": "high",
+                 "source_site_id": 6, "longitude": LOC_LNG + 0.000001, "latitude": LOC_LAT - 0.000001,
+                 "notes": LOC_NOTE + " ", "public": True, "classification": "impacted"}
+        for k, v in wrong.items():
+            st = replay_state(corrected=True)
+            st["existing_station_keys"][f"{NS}:ST-1"][k] = v
+            with self.subTest(field=k), self.assertRaisesRegex(PlanError, "different identity"):
+                build_plan(export(), EXPORT_SHA, pinned_manifest(raw), snap(**st), location_correction_raw=raw)
+
+    def test_corrected_fields_are_never_matched_by_omission(self):
+        raw = loc_raw()
+        for k in CORRECTED:
+            st = replay_state(corrected=True)
+            del st["existing_station_keys"][f"{NS}:ST-1"][k]
+            with self.subTest(field=k), self.assertRaisesRegex(PlanError, "different identity"):
+                build_plan(export(), EXPORT_SHA, pinned_manifest(raw), snap(**st), location_correction_raw=raw)
+
+    def test_unlocated_expectation_now_covers_the_location_columns(self):
+        build_plan(export(), EXPORT_SHA, manifest(), snap(**replay_state(corrected=False)))  # control
+        for k, v in (("coordinate_quality_tier", "medium"), ("source_site_id", 5), ("longitude", LOC_LNG),
+                     ("latitude", LOC_LAT), ("notes", "x")):
+            st = replay_state(corrected=False)
+            st["existing_station_keys"][f"{NS}:ST-1"][k] = v
+            with self.subTest(field=k), self.assertRaisesRegex(PlanError, "different identity"):
+                build_plan(export(), EXPORT_SHA, manifest(), snap(**st))
+
+    def test_bound_station_absent_is_refused_the_loader_never_writes_it(self):
+        raw = loc_raw()
+        with self.assertRaisesRegex(PlanError, "bound by the location correction but absent"):
+            build_plan(export(), EXPORT_SHA, pinned_manifest(raw), snap(), location_correction_raw=raw)
+        p = build_plan(export(), EXPORT_SHA, manifest(), snap())  # control: without the pin it is inserted unlocated
+        self.assertEqual([s["coordinate_state"] for s in p.samples], ["unlocated"])
+
+    def test_pin_and_file_must_go_together(self):
+        raw = loc_raw()
+        with self.assertRaisesRegex(PlanError, "does not pin one"):
+            build_plan(export(), EXPORT_SHA, manifest(), snap(**replay_state(corrected=True)),
+                       location_correction_raw=raw)
+        with self.assertRaisesRegex(PlanError, "its file is required"):
+            build_plan(export(), EXPORT_SHA, pinned_manifest(raw), snap(**replay_state(corrected=True)))
+        with self.assertRaisesRegex(PlanError, "does not match manifest.location_correction.sha256"):
+            build_plan(export(), EXPORT_SHA, pinned_manifest(raw), snap(**replay_state(corrected=True)),
+                       location_correction_raw=raw + b" ")
+
+    def test_manifest_shape(self):
+        raw = loc_raw()
+        for bad in ({"sha256": "x", "ref": "r"}, {"sha256": "a" * 64}, {"sha256": "a" * 64, "ref": " "},
+                    {"sha256": "a" * 64, "ref": "r", "extra": 1}, "a" * 64):
+            m = manifest()
+            m["location_correction"] = bad
+            with self.subTest(bad=bad), self.assertRaisesRegex(PlanError, "location_correction must be"):
+                build_plan(export(), EXPORT_SHA, m, snap(), location_correction_raw=raw)
+        m = pinned_manifest(raw)
+        m["dra"]["site_id"] = None
+        with self.assertRaisesRegex(PlanError, "requires dra.site_id"):
+            build_plan(export(), EXPORT_SHA, m, snap(), location_correction_raw=raw)
+
+    def test_file_content_is_validated_two_sided(self):
+        st = replay_state(corrected=True)
+        ok = loc_raw()
+        build_plan(export(), EXPORT_SHA, pinned_manifest(ok), snap(**st), location_correction_raw=ok)  # control
+
+        def bind(**kw):
+            d = loc_doc()
+            d["station_bindings"][0].update(kw)
+            return d
+        cases = {
+            "schema": loc_doc(schema="other"), "verdict": loc_doc(verdict="OTHER"),
+            "dra_id": loc_doc(dra={"id": "00000000-0000-4000-8000-000000000000", "evidence_supported": True, "site_id": 5}),
+            "site_mismatch": loc_doc(dra={"id": DRA_ID, "evidence_supported": True, "site_id": 6}),
+            "site_bool": loc_doc(dra={"id": DRA_ID, "evidence_supported": True, "site_id": True}),
+            "not_supported": loc_doc(dra={"id": DRA_ID, "evidence_supported": False, "site_id": 5}),
+            "source_doc": loc_doc(source_document={"sha256": "f" * 64}), "count": loc_doc(station_count=2),
+            "empty": loc_doc(station_bindings=[], station_count=0),
+            "duplicate": loc_doc(station_bindings=[loc_doc()["station_bindings"][0]] * 2, station_count=2),
+            "station": bind(station_key="ST-9"), "label": bind(station_label="Other"), "event": bind(event_key="EV-2"),
+            "sample": bind(sample_label="S-9"), "interchange_located": bind(station_key="ST-3", station_label="Synthetic 3",
+                                                                            event_key="EV-3", sample_label="S-3"),
+            "coords_nan": bind(coordinates=[float("nan"), LOC_LAT]), "coords_range": bind(coordinates=[LOC_LNG, 91.0],
+                                                                                          geometry_wkt=f"POINT({LOC_LNG!r} 91.0)"),
+            "coords_int": bind(coordinates=[-123, 49], geometry_wkt="POINT(-123 49)"),
+            "wkt": bind(geometry_wkt="POINT(0 0)"), "tier": bind(coordinate_quality_tier="high"),
+            "source": bind(coordinate_source="surveyed"), "state": bind(coordinate_state="unlocated"),
+            "srid": bind(srid=3857), "kind": bind(location_kind="SURVEYED_STATION"), "binding_site": bind(source_site_id=6),
+            "note_blank": bind(provenance_note="  "), "note_missing": bind(provenance_note=None),
+        }
+        for name, doc in cases.items():
+            raw = loc_raw(doc)
+            # NaN is refused even earlier, by the strict parser (non-standard JSON constant).
+            with self.subTest(case=name), self.assertRaisesRegex(PlanError, "location correction|non-standard JSON"):
+                build_plan(export(), EXPORT_SHA, pinned_manifest(raw), snap(**st), location_correction_raw=raw)
+        raw = loc_raw()
+        with self.assertRaisesRegex(PlanError, "location correction"):  # the manifest ref must equal the file reference
+            build_plan(export(), EXPORT_SHA, pinned_manifest(raw, ref="AQ-LOC-1:OTHER"), snap(**st),
+                       location_correction_raw=raw)
+
+    def test_duplicate_json_members_in_the_file_are_refused(self):
+        raw = loc_raw().replace(b'"schema":', b'"schema": "x", "schema":', 1)
+        with self.assertRaisesRegex(PlanError, "duplicate JSON member"):
+            build_plan(export(), EXPORT_SHA, pinned_manifest(raw), snap(**replay_state(corrected=True)),
+                       location_correction_raw=raw)
+
+    def test_plans_without_a_pin_hash_as_the_reviewed_fc10a364_planner(self):
+        """Byte-identity with the reviewed planner for every plan without a correction pin (P / M / D plan shas)."""
+        import importlib.util
+        import subprocess
+        import tempfile
+        r = subprocess.run(["git", "-C", str(pathlib.Path(__file__).resolve().parent), "show",
+                            "fc10a3645f1184b6807c40dfd526406684fca1bf:scripts/matrix-map/s8/s8_load_plan.py"],
+                           capture_output=True)
+        if r.returncode != 0:
+            self.skipTest("reviewed commit fc10a364 not available in this clone")
+        with tempfile.TemporaryDirectory() as d:
+            f = pathlib.Path(d) / "s8_load_plan_fc10a364.py"
+            f.write_bytes(r.stdout)
+            spec = importlib.util.spec_from_file_location("s8_load_plan_fc10a364", f)
+            old = importlib.util.module_from_spec(spec)
+            sys.modules["s8_load_plan_fc10a364"] = old  # dataclasses resolve the defining module by name
+            try:
+                spec.loader.exec_module(old)
+            except BaseException:
+                sys.modules.pop("s8_load_plan_fc10a364", None)
+                raise
+        for name, state in (("first_load", {}), ("replay", replay_state(corrected=False, full_unlocated=False))):
+            new_plan = build_plan(export(), EXPORT_SHA, manifest(), snap(**state))
+            old_snap = old.Snapshot(**{k: v for k, v in snap(**state).__dict__.items()})
+            with self.subTest(case=name):
+                self.assertEqual(new_plan.sha256(), old.build_plan(export(), EXPORT_SHA, manifest(), old_snap).sha256())
+        sys.modules.pop("s8_load_plan_fc10a364", None)
+
+
+class LoaderLocationCorrectionTests(unittest.TestCase):
+    def test_run_binds_the_correction_before_any_database_read(self):
+        import s8_aquatic_load as lo
+
+        class NoDb:
+            autocommit = False
+
+            def cursor(self):
+                raise AssertionError("database touched before the correction was bound")
+        raw_check, sha = recheck_file()
+        m = manifest()
+        m["overlap_recheck_sha256"] = sha
+        lraw = loc_raw()
+        saved = lo.verify_code_identity
+        lo.verify_code_identity = lambda _s: None
+        try:
+            with self.assertRaisesRegex(PlanError, "its file is required"):
+                lo.run(NoDb(), export(), EXPORT_SHA, dict(m, location_correction=pinned_manifest(lraw)["location_correction"]),
+                       overlap_recheck_raw=raw_check)
+            with self.assertRaisesRegex(PlanError, "does not pin one"):
+                lo.run(NoDb(), export(), EXPORT_SHA, m, overlap_recheck_raw=raw_check, location_correction_raw=lraw)
+        finally:
+            lo.verify_code_identity = saved
+
+    def test_snapshot_reads_the_location_columns(self):
+        import inspect
+        import s8_aquatic_load as lo
+        src = inspect.getsource(lo.read_snapshot)
+        for col in ("coordinate_quality_tier", "source_site_id", "longitude", "latitude", "notes"):
+            self.assertIn(col, src.split("FROM matrix_map.samples WHERE source_station_key LIKE")[0])
+
+    def test_cli_validate_reports_bound_stations(self):
+        import contextlib
+        import io
+        import json as _json
+        import tempfile
+        import s8_aquatic_load as lo
+        e = export()
+        raw_e = _json.dumps(e).encode("ascii")
+        import hashlib
+        lraw = loc_raw()
+        m = pinned_manifest(lraw)
+        m["export_sha256"] = hashlib.sha256(raw_e).hexdigest()
+        with tempfile.TemporaryDirectory() as d:
+            pe, pm, pl = (pathlib.Path(d) / n for n in ("e.json", "m.json", "l.json"))
+            pe.write_bytes(raw_e)
+            pm.write_text(_json.dumps(m), encoding="utf-8")
+            pl.write_bytes(lraw)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = lo.main(["--export", str(pe), "--manifest", str(pm), "--mode", "validate", "--location-correction",
+                              str(pl)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(_json.loads(out.getvalue())["location_correction_bound_stations"], 1)
+            with self.assertRaisesRegex(PlanError, "its file is required"):
+                lo.main(["--export", str(pe), "--manifest", str(pm), "--mode", "validate"])
+
+
 if __name__ == "__main__":
     result = unittest.main(exit=False, verbosity=1).result
     sys.exit(0 if result.wasSuccessful() else 1)
