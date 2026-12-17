@@ -9,9 +9,30 @@ Modes
             manifest.overlap_recheck_sha256. It is re-run (read-only savepoint) and its result must
             hash to manifest.overlap_substantive_sha256.
   apply     ONLY with --apply --approved-plan-sha256 <sha>: one transaction that takes the per-DRA
-            advisory lock, locks measurements, re-runs the pinned overlap query, re-reads the snapshot,
-            rebuilds the plan and refuses unless its SHA256 equals the approved one, then inserts DRA (if new), samples, events, measurements and one
-            service_role_audit row (rpc_name 's8_aquatic_load'); any failure rolls back everything.
+            advisory lock, then (N1 10.4) LOCKs dras, samples, sample_events, substances, measurements and
+            source_positions IN SHARE ROW EXCLUSIVE MODE (this order), then the DRA row FOR UPDATE, re-runs
+            the pinned overlap query, re-reads the snapshot, rebuilds the plan and refuses unless its SHA256
+            equals the approved one, then inserts DRA (if new), samples, events, measurements, source
+            positions (and the PRINTED_LESS_THAN -> MEASURED corrections), runs SET CONSTRAINTS ALL IMMEDIATE,
+            hashes the DRA content and writes one service_role_audit row (rpc_name 's8_aquatic_load'); any
+            failure rolls back everything. Lock timeout (55P03) and deadlock (40P01) are refusals.
+            While the load runs, other matrix_map writers (flip_dra_public on any DRA, catalog writes, the
+            BN-RRM ETL) wait until it commits or refuses. Deadlocks: a writer that takes the same tables in
+            another order inside one transaction (e.g. FK order, substances before dras) can form a cycle with
+            the loader; PostgreSQL then aborts ONE side with 40P01. If the loader is the victim it refuses and
+            writes nothing (retry later); if the other writer is the victim it is rolled back and must retry.
+            Usually the other writers simply wait; a 40P01 abort is rare. The contract 10.4 order is kept.
+
+N1 (coverage contract r14): the loader requires matrix_map.source_positions (migration 20261214120000).
+If the table is absent it REFUSES (fail closed) instead of planning without positions: after that
+migration every S8 measurement in a release-controlled DRA needs its MEASURED position at commit, and a
+pre-migration load without positions would only create backfill work. FIRST (before the advisory lock,
+the table locks and the overlap re-check, in dry-run and apply) it verifies the md5 pins of the N1
+functions, the N1 triggers, FORCE RLS and the grants of source_positions and of the coverage RPC and the
+two replaced functions; a mismatch refuses without taking any lock. The pins are verified again inside
+the snapshot read (under the locks in apply). Dry-run and apply output a "preflight" object (server_version,
+server_version_num, n1_pin_check MATCH and the pinned object counts): the first dry-run after the migration
+is the recorded, read-only live pin verification.
 
 Apply is a Supabase/provider write: it requires the CLAUDE.md rule-2 gate (exact plan bytes +
 SHA256, /codex-review GREEN, explicit owner approval of that exact write). Credentials come only
@@ -31,8 +52,9 @@ from decimal import Decimal
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from s8_load_plan import (  # noqa: E402
-    Plan, PlanError, Snapshot, build_plan, canonical_json, loads_strict, sha256_bytes, unbound_mapped_occurrences,
-    validate_bindings, validate_export, validate_manifest)
+    COVERAGE_REFS, KINDS, Plan, PlanError, Snapshot, build_plan, canonical_json, kind_of,
+    loads_strict, sha256_bytes, unbound_mapped_occurrences, unused_bindings, validate_bindings, validate_export,
+    validate_manifest)
 
 RPC_NAME = "s8_aquatic_load"
 
@@ -48,6 +70,119 @@ class PostCommitReadbackError(RuntimeError):
 MEMBER_HIDDEN_SUMMARY_DEF_MD5 = "809ddce47f5934fefef5b469fea727ac"
 
 LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtextextended('matrix_map.release_control:' || %s::text, 0))"
+
+# N1 10.4: after the advisory lock and before the DRA row lock, in THIS order. Every table the overlap re-check
+# and the snapshot read is serialized until COMMIT; SHARE ROW EXCLUSIVE is self-exclusive and blocks concurrent
+# INSERT/UPDATE/DELETE, while plain reads continue. Deadlock behaviour (kept order, disclosed): other writers
+# normally wait; one that locks these tables in another order in one transaction can, rarely, deadlock with the
+# loader and PostgreSQL aborts one side with 40P01 -- the other writer then rolls back and must retry, or the
+# loader refuses (rolled back, nothing written).
+APPLY_LOCK_TABLES = ("dras", "samples", "sample_events", "substances", "measurements", "source_positions")
+
+N1_TABLE_ABSENT = ("matrix_map.source_positions does not exist: the N1 migration 20261214120000 is not applied. "
+                   "This loader writes a MEASURED source position for every S8 measurement and refuses to run "
+                   "without the table (fail closed); nothing was read or written")
+
+# N1 pins (read-only, before planning; refuse on mismatch). md5 of pg_get_functiondef for every function the
+# N1 contract relies on, exactly as supabase/migrations/20261214120000_matrix_map_s8_source_positions.sql
+# defines it (enforce_release_controlled_content_write as M defines it), computed on the local replica.
+# Any reviewed change to those definitions must update these pins and the replica pin test.
+N1_FUNCTION_DEF_MD5 = {
+    "matrix_map.dra_release_content_sha256(uuid)": "0e33959ff837b80b9ea668991f35b744",
+    "matrix_map.fetch_coverage_with_release_state(uuid[],text[],text[],integer,integer)": "45245baf0a68100d91e2b2bf66840e32",
+    "matrix_map.enforce_source_position_linkage()": "7c582bfa3d17d5b9d4d2c3d44470d80c",
+    "matrix_map.enforce_measurement_source_position()": "af0b07f9dd17461e6212fde4e1dd7626",
+    "matrix_map.refuse_source_position_delete()": "fc30d3c5db4514285bc05946778409b5",
+    "matrix_map.refuse_reparent_with_source_positions()": "7ee8624a127f96a72b1fd8bd5e055c0d",
+    "matrix_map.enforce_publish_requires_positions()": "a04582f50ecd73cfde0374da8ed33632",
+    "matrix_map.serialize_substance_write_with_release()": "5476f33601c114ed27bec233f3015aae",
+    "matrix_map.enforce_release_controlled_content_write()": "1eb8c25490f6b553f89e26fc8177ab6f",
+}
+# md5 of pg_get_triggerdef (covers timing, events, column list, WHEN, DEFERRABLE INITIALLY DEFERRED and the
+# function); each trigger must also be enabled (tgenabled = 'O').
+N1_TRIGGER_DEF_MD5 = {
+    ("dras", "trg_dras_publish_requires_positions"): "e2fc61411486f920f1f30370fb1b7127",
+    ("measurements", "trg_measurements_source_position_insert"): "952416a029cb19e02e89a6abc0584cad",
+    ("measurements", "trg_measurements_source_position_update"): "273f92d5ce0fe1bd44b7c611723d3988",
+    ("sample_events", "trg_sample_events_reparent_guard"): "5ff0e578565a77b9887464f4985f50c6",
+    ("samples", "trg_samples_reparent_guard"): "73782eabfbc0c09ac3ec2bbf2bbd5d33",
+    ("source_positions", "trg_source_positions_linkage"): "20440d2c64846761b9dfc1f1823fce24",
+    ("source_positions", "trg_source_positions_no_delete"): "a47511f6d9ea204a91e5e3fec46a23fd",
+    ("source_positions", "trg_source_positions_no_truncate"): "d6df08ebba67000b2ece83196eba6e95",
+    ("source_positions", "trg_source_positions_release_controlled_content"): "3c8c26030afe3077122ce36a0da23387",
+    ("substances", "trg_substances_serialize_with_release"): "b009922e4f48ae8d1b62389e5ca24e00",
+}
+COVERAGE_RPC = "matrix_map.fetch_coverage_with_release_state(uuid[],text[],text[],integer,integer)"
+N1_REPLACED_FUNCTIONS = ("matrix_map.dra_release_content_sha256(uuid)",
+                         "matrix_map.serialize_substance_write_with_release()")
+LOCK_REFUSAL_SQLSTATES = {"55P03": "lock timeout", "40P01": "deadlock"}
+
+
+def require_source_positions(cur) -> None:
+    cur.execute("SELECT to_regclass('matrix_map.source_positions') IS NOT NULL")
+    row = cur.fetchone()
+    if not row or row[0] is not True:
+        raise PlanError(N1_TABLE_ABSENT)
+
+
+def verify_n1_objects(cur) -> dict:
+    """Fail closed unless the live N1 objects are exactly the reviewed ones (contract 6 pins). Read-only (catalog
+    reads only, no table lock). Returns the preflight record (server version and the pin result) that dry-run and
+    apply print, so the post-migration live pin verification is an explicit, recorded step."""
+    require_source_positions(cur)
+    cur.execute("SELECT current_setting('server_version'), current_setting('server_version_num')::int")
+    server_version, server_version_num = cur.fetchone()
+    where = f" (server_version {server_version})"
+    sigs = sorted(N1_FUNCTION_DEF_MD5)
+    cur.execute("""SELECT s.sig, CASE WHEN p.oid IS NULL THEN NULL ELSE md5(pg_get_functiondef(p.oid)) END,
+                          CASE WHEN p.oid IS NULL THEN NULL ELSE pg_get_userbyid(p.proowner) END
+                   FROM unnest(%s::text[]) AS s(sig)
+                   LEFT JOIN pg_proc p ON p.oid = to_regprocedure(s.sig)""", (sigs,))
+    for sig, md5_, owner in cur.fetchall():
+        if md5_ != N1_FUNCTION_DEF_MD5[sig]:
+            raise PlanError(f"N1 pin mismatch: {sig} is missing or differs from the reviewed definition{where}")
+        if owner != "matrix_map_owner":
+            raise PlanError(f"N1 pin mismatch: {sig} must be owned by matrix_map_owner{where}")
+    cur.execute("""SELECT c.relname, t.tgname, md5(pg_get_triggerdef(t.oid)), t.tgenabled::text
+                   FROM pg_trigger t
+                   JOIN pg_class c ON c.oid = t.tgrelid
+                   JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE n.nspname = 'matrix_map' AND NOT t.tgisinternal""")
+    live = {(rel, name): (md5_, enabled) for rel, name, md5_, enabled in cur.fetchall()}
+    for key, want in sorted(N1_TRIGGER_DEF_MD5.items()):
+        got = live.get(key)
+        if got is None or got[0] != want or got[1] != "O":
+            raise PlanError(f"N1 pin mismatch: trigger {key[1]} on matrix_map.{key[0]} is missing, disabled or "
+                            f"differs from the reviewed definition{where}")
+    cur.execute("""SELECT c.relrowsecurity, c.relforcerowsecurity,
+                          (SELECT count(*) FROM pg_policy pol WHERE pol.polrelid = c.oid),
+                          (SELECT coalesce(array_agg(coalesce(r.rolname, 'PUBLIC') || ':' || a.privilege_type
+                                                     ORDER BY coalesce(r.rolname, 'PUBLIC') || ':' || a.privilege_type),
+                                           ARRAY[]::text[])
+                           FROM aclexplode(c.relacl) a LEFT JOIN pg_roles r ON r.oid = a.grantee
+                           WHERE a.grantee <> c.relowner)
+                   FROM pg_class c WHERE c.oid = 'matrix_map.source_positions'::regclass""")
+    rls, force, policies, grants = cur.fetchone()
+    if not (rls is True and force is True and policies == 0 and list(grants) == ["matrix_map_owner:SELECT"]):
+        raise PlanError("N1 pin mismatch: matrix_map.source_positions must have ENABLE + FORCE RLS, no policies and "
+                        f"only SELECT granted to matrix_map_owner{where}")
+    cur.execute("""SELECT has_function_privilege('authenticated', %(f)s, 'EXECUTE'),
+                          has_function_privilege('anon', %(f)s, 'EXECUTE'),
+                          has_function_privilege('service_role', %(f)s, 'EXECUTE')""", {"f": COVERAGE_RPC})
+    if tuple(cur.fetchone()) != (True, False, False):
+        raise PlanError(f"N1 pin mismatch: fetch_coverage_with_release_state must be executable by authenticated only"
+                        f"{where}")
+    # P3-2: the two replaced functions are executable by no API role (migration header precondition + SECTION 3f).
+    for sig in N1_REPLACED_FUNCTIONS:
+        cur.execute("""SELECT has_function_privilege('authenticated', %(f)s, 'EXECUTE'),
+                              has_function_privilege('anon', %(f)s, 'EXECUTE'),
+                              has_function_privilege('service_role', %(f)s, 'EXECUTE')""", {"f": sig})
+        if tuple(cur.fetchone()) != (False, False, False):
+            raise PlanError(f"N1 pin mismatch: {sig} must not be executable by authenticated, anon or service_role"
+                            f"{where}")
+    return {"server_version": server_version, "server_version_num": server_version_num, "n1_pin_check": "MATCH",
+            "n1_functions_pinned": len(N1_FUNCTION_DEF_MD5), "n1_triggers_pinned": len(N1_TRIGGER_DEF_MD5)}
+
 
 # Keys of the overlap query result that change on every run; everything else is substantive.
 OVERLAP_VOLATILE_KEYS = ("observed_at", "pg_snapshot")
@@ -100,6 +235,7 @@ def read_snapshot(cur, manifest: dict, ns: str, lock: bool = False) -> Snapshot:
     """lock=True only inside the apply transaction: mapped substance rows are locked FOR SHARE so the
     catalog content bound into the approved plan cannot change before commit (sol R2 P2)."""
     dra_id = manifest["dra"]["id"]
+    verify_n1_objects(cur)  # N1: table present and every reviewed object pinned, before any planning read
     # Aquatic response: members must not see held S8 counts/ids. The live samples RPC must carry the
     # reviewed suppression (both member-only hidden queries exclude release-controlled DRAs).
     cur.execute("""SELECT d, md5(d) FROM (SELECT pg_get_functiondef(
@@ -129,13 +265,20 @@ def read_snapshot(cur, manifest: dict, ns: str, lock: bool = False) -> Snapshot:
                         JOIN matrix_map.sample_events e ON e.id = m.sample_event_id
                         JOIN matrix_map.samples s ON s.id = e.sample_id
                         WHERE s.source_dra_id = %(d)s
-                          AND (m.source_occurrence_id IS NULL OR m.source_occurrence_id NOT LIKE %(p)s))""",
+                          AND (m.source_occurrence_id IS NULL OR m.source_occurrence_id NOT LIKE %(p)s))
+                   + (SELECT count(*) FROM matrix_map.source_positions sp
+                        JOIN matrix_map.sample_events e ON e.id = sp.sample_event_id
+                        JOIN matrix_map.samples s ON s.id = e.sample_id
+                        WHERE s.source_dra_id = %(d)s AND sp.source_occurrence_id NOT LIKE %(p)s)""",
                 {"d": dra_id, "p": prefix})
     foreign = cur.fetchone()[0]
     # Plan 6a.5: a dedicated DRA carries no site aggregates (none may ever reference it).
     cur.execute("SELECT count(*) FROM matrix_map.site_aggregate_publications WHERE source_dra_id = %s", (dra_id,))
     foreign += cur.fetchone()[0]
-    keys = sorted(set(manifest["substance_map"].values()))
+    # Mapped keys plus the keys of display_only bindings (N1: catalog labels of coverage records).
+    # Fetch (and lock) every catalog row any display_only binding names; the planner uses only the non-DEFERRED ones.
+    all_display = {b["route_to_key"] for b in manifest["occurrence_bindings"].values() if b.get("display_only") is True}
+    keys = sorted(set(manifest["substance_map"].values()) | all_display)
     cur.execute("SELECT key, id::text, display_name, cas_number, aliases, contaminant_class"
                 " FROM matrix_map.substances WHERE key = ANY(%s) ORDER BY key" + (" FOR SHARE" if lock else ""),
                 (keys,))
@@ -160,18 +303,38 @@ def read_snapshot(cur, manifest: dict, ns: str, lock: bool = False) -> Snapshot:
            for k, d, a, b, sk in cur.fetchall()}
     cur.execute("""SELECT m.source_occurrence_id, e.source_event_key, sub.key, m.medium, m.value, m.unit,
                           m.raw_unit, m.raw_value, m.detection_limit, m.qualifier, m.censored, m.notes,
-                          m.source_origin, m.source_adjudication_ref, m.release_disposition_ref
+                          m.source_origin, m.source_adjudication_ref, m.release_disposition_ref, m.id::text
                    FROM matrix_map.measurements m
                    JOIN matrix_map.sample_events e ON e.id = m.sample_event_id
                    JOIN matrix_map.substances sub ON sub.id = m.substance_id
                    WHERE m.source_occurrence_id LIKE %s""", (prefix,))
+    # measurement_id is not compared by the planner (it iterates planned fields only); apply uses it to backfill
+    # a MEASURED position for a loaded measurement from this locked snapshot.
     ocols = ["source_occurrence_id", "source_event_key", "substance_key", "medium", "value", "unit", "raw_unit",
              "raw_value", "detection_limit", "qualifier", "censored", "notes", "source_origin",
-             "source_adjudication_ref", "release_disposition_ref"]
+             "source_adjudication_ref", "release_disposition_ref", "measurement_id"]
     occ = {}
     for row in cur.fetchall():
         d = dict(zip(ocols, row))
         occ[d["source_occurrence_id"]] = d
+    cur.execute("""SELECT p.source_occurrence_id, e.source_event_key, p.position_kind, p.source_table_id,
+                          p.source_table_label, p.source_analyte_id, p.printed_analyte, sub.key, p.printed_text,
+                          p.printed_threshold, p.printed_unit, p.source_origin, p.source_adjudication_ref,
+                          p.release_disposition_ref, p.interpretation_ref, p.source_position, p.original_line_sha256,
+                          p.notes, m.source_occurrence_id
+                   FROM matrix_map.source_positions p
+                   JOIN matrix_map.sample_events e ON e.id = p.sample_event_id
+                   LEFT JOIN matrix_map.substances sub ON sub.id = p.substance_id
+                   LEFT JOIN matrix_map.measurements m ON m.id = p.measurement_id
+                   WHERE p.source_occurrence_id LIKE %s""", (prefix,))
+    pcols = ["source_occurrence_id", "source_event_key", "position_kind", "source_table_id", "source_table_label",
+             "source_analyte_id", "printed_analyte", "substance_key", "printed_text", "printed_threshold",
+             "printed_unit", "source_origin", "source_adjudication_ref", "release_disposition_ref",
+             "interpretation_ref", "source_position", "original_line_sha256", "notes", "measurement_occurrence"]
+    positions = {}
+    for row in cur.fetchall():
+        d = dict(zip(pcols, row))
+        positions[d["source_occurrence_id"]] = d
     site_rows = []
     # The same-site screen is an additional check only; clearance comes from the hash-pinned
     # overlap adjudication the planner requires for every load (Aquatic Q7).
@@ -192,12 +355,14 @@ def read_snapshot(cur, manifest: dict, ns: str, lock: bool = False) -> Snapshot:
     return Snapshot(dra=dra, active_grants_on_dra=grants, dra_foreign_rows=foreign, substances=substances,
                     existing_station_keys=stations, existing_event_keys=evs, existing_occurrences=occ,
                     site_non_s8_rows=site_rows, unlocated_total=unlocated,
-                    substance_rows=substance_rows, member_hidden_suppressed=suppressed)
+                    substance_rows=substance_rows, member_hidden_suppressed=suppressed,
+                    existing_positions=positions)
 
 
 def apply_plan(cur, plan: Plan, manifest: dict, export_sha256: str, snapshot: Snapshot,
-               overlap_substantive_sha256: str | None = None) -> dict:
-    """Executes inside the caller's open transaction. Caller commits only if this returns."""
+               overlap_substantive_sha256: str | None = None, preflight: dict | None = None) -> dict:
+    """Executes inside the caller's open transaction. Caller commits only if this returns. `preflight` (server
+    version + pin result from verify_n1_objects) is recorded in the audit row."""
     dra = manifest["dra"]
     cur.execute("SELECT set_config('matrix_map.release_control_write', 'loader', true)")
     if plan.create_dra:
@@ -235,24 +400,62 @@ def apply_plan(cur, plan: Plan, manifest: dict, export_sha256: str, snapshot: Sn
                     (station_ids[e["source_station_key"]], e["event_date"], e["depth_min_m"], e["depth_max_m"],
                      e["notes"], e["source_event_key"]))
         event_ids[e["source_event_key"]] = cur.fetchone()[0]
-    needed = {m["source_event_key"] for m in plan.measurements} - set(event_ids)
+    needed = ({m["source_event_key"] for m in plan.measurements} | {p["source_event_key"] for p in plan.positions}
+              | {p["source_event_key"] for p in plan.positions_update}) - set(event_ids)
     if needed:
         cur.execute("SELECT source_event_key, id::text FROM matrix_map.sample_events WHERE source_event_key = ANY(%s)",
                     (sorted(needed),))
         event_ids.update(dict(cur.fetchall()))
+    measurement_ids: dict[str, str] = {}
     for m in plan.measurements:
         cur.execute("""INSERT INTO matrix_map.measurements (sample_event_id, substance_id, medium, value, unit,
                          raw_value, raw_unit, detection_limit, qualifier, censored, notes, source_occurrence_id,
                          source_origin, source_adjudication_ref, release_disposition_ref)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id::text""",
                     (event_ids[m["source_event_key"]], snapshot.substances[m["substance_key"]], m["medium"],
                      m["value"], m["unit"], m["raw_value"], m["raw_unit"], m["detection_limit"], m["qualifier"],
                      m["censored"], m["notes"], m["source_occurrence_id"], m["source_origin"],
                      m["source_adjudication_ref"], m["release_disposition_ref"]))
+        measurement_ids[m["source_occurrence_id"]] = cur.fetchone()[0]
+    # N1 source positions. A MEASURED position links the measurement just inserted, or (backfill) the loaded
+    # measurement's id from the locked snapshot.
+    for p in plan.positions:
+        occ = p["source_occurrence_id"]
+        mid = None
+        if p["position_kind"] == "MEASURED":
+            mid = measurement_ids.get(occ) or snapshot.existing_occurrences[occ]["measurement_id"]
+        cur.execute("""INSERT INTO matrix_map.source_positions (source_occurrence_id, sample_event_id, position_kind,
+                         measurement_id, source_table_id, source_table_label, source_analyte_id, printed_analyte,
+                         substance_id, printed_text, printed_threshold, printed_unit, source_origin,
+                         source_adjudication_ref, release_disposition_ref, interpretation_ref, source_position,
+                         original_line_sha256, notes)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)""",
+                    (occ, event_ids[p["source_event_key"]], p["position_kind"], mid, p["source_table_id"],
+                     p["source_table_label"], p["source_analyte_id"], p["printed_analyte"],
+                     snapshot.substances[p["substance_key"]] if p["substance_key"] else None, p["printed_text"],
+                     p["printed_threshold"], p["printed_unit"], p["source_origin"], p["source_adjudication_ref"],
+                     p["release_disposition_ref"], p["interpretation_ref"], json.dumps(p["source_position"]),
+                     p["original_line_sha256"], p["notes"]))
+    # Reviewed lifecycle correction PRINTED_LESS_THAN -> MEASURED (after B4): printed_text and printed_unit kept.
+    for p in plan.positions_update:
+        occ = p["source_occurrence_id"]
+        cur.execute("""UPDATE matrix_map.source_positions
+                          SET position_kind = 'MEASURED', measurement_id = %s, substance_id = %s,
+                              printed_threshold = NULL, source_origin = %s, source_adjudication_ref = %s,
+                              release_disposition_ref = %s, interpretation_ref = %s, notes = %s
+                        WHERE source_occurrence_id = %s AND position_kind = 'PRINTED_LESS_THAN'""",
+                    (measurement_ids[occ], snapshot.substances[p["substance_key"]], p["source_origin"],
+                     p["source_adjudication_ref"], p["release_disposition_ref"], p["interpretation_ref"],
+                     p["notes"], occ))
+        if cur.rowcount != 1:
+            raise PlanError(f"lifecycle correction of {occ} did not update exactly one PRINTED_LESS_THAN position")
+    # The deferred measurement/position constraint triggers fire NOW, inside the operation, before the hash.
+    cur.execute("SET CONSTRAINTS ALL IMMEDIATE")
     cur.execute("SELECT matrix_map.dra_release_content_sha256(%s)", (dra["id"],))
     content = cur.fetchone()[0]
     counts = plan.counts()
-    affected = counts["samples_insert"] + counts["events_insert"] + counts["measurements_insert"] + int(plan.create_dra)
+    affected = (counts["samples_insert"] + counts["events_insert"] + counts["measurements_insert"]
+                + counts["positions_insert"] + counts["positions_update"] + int(plan.create_dra))
     summary = {"manifest_sha256": sha256_bytes(canonical_json(manifest)), "interchange_sha256": export_sha256,
                "aquatic_response_sha256": manifest["aquatic_response_sha256"],
                "overlap_candidate_list_sha256": manifest["overlap_candidate_list_sha256"],
@@ -261,7 +464,11 @@ def apply_plan(cur, plan: Plan, manifest: dict, export_sha256: str, snapshot: Sn
                "operation_key": plan.operation_key, "plan_sha256": plan.sha256(), "counts": counts,
                "na_coverage_count": len(plan.na_coverage), "loader_git_sha": manifest["loader_git_sha"],
                "catalog_mapping_ref": manifest["catalog_mapping_ref"],
-               "dra_id": dra["id"], "dra_content_sha256": content}
+               "coverage_refs": {k: manifest.get(k) for k in COVERAGE_REFS},
+               "positions_by_kind": {"inserted": {k: counts["positions_insert_" + k.lower()] for k in KINDS},
+                                     "updated_to_measured": counts["positions_update"],
+                                     "matched": counts["positions_matched"]},
+               "dra_id": dra["id"], "dra_content_sha256": content, "preflight": preflight}
     cur.execute("""INSERT INTO matrix_map.service_role_audit (rpc_name, invoked_by_role, args_summary, affected_rows, notes)
                    VALUES (%s, current_user, %s::jsonb, %s, 'S8 admin-only staging load (R2)')""",
                 (RPC_NAME, json.dumps(summary, sort_keys=True), affected))
@@ -282,13 +489,16 @@ def run(conn, export: dict, export_sha256: str, manifest: dict, *, apply: bool =
         conn.set_session(readonly=True)
         try:
             with conn.cursor() as cur:
+                require_source_positions(cur)  # N1: fail closed before anything else is read
+                preflight = verify_n1_objects(cur)  # P3-3: pins before the overlap re-check and any planning read
                 overlap_recheck(cur, recheck, manifest)
                 snap = read_snapshot(cur, manifest, ns)
                 plan = build_plan(export, export_sha256, manifest, snap)
         finally:
             conn.rollback()
             conn.set_session(readonly=False)
-        return {"mode": "dry-run", "plan_sha256": plan.sha256(), "counts": plan.counts(), "plan": plan.to_json()}
+        return {"mode": "dry-run", "preflight": preflight, "plan_sha256": plan.sha256(), "counts": plan.counts(),
+                "plan": plan.to_json()}
     if not approved_plan_sha256:
         raise PlanError("--apply requires --approved-plan-sha256")
     try:
@@ -298,18 +508,27 @@ def run(conn, export: dict, export_sha256: str, manifest: dict, *, apply: bool =
             cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             cur.execute("SET LOCAL lock_timeout = '10s'")
             cur.execute("SET LOCAL statement_timeout = '120s'")
-            cur.execute(LOCK_SQL, (manifest["dra"]["id"],))  # lock order: advisory lock, then DRA row
+            require_source_positions(cur)  # N1: fail closed (clear message) before any lock
+            # P3-3: the pins are verified BEFORE any lock, so a mismatch never blocks other matrix_map writers.
+            # read_snapshot verifies them again under the locks.
+            preflight = verify_n1_objects(cur)
+            # Lock order (N1 10.4): advisory lock -> the six tables -> DRA row. Serializes the duplicate screen
+            # and the snapshot with every other matrix_map writer (BN-RRM ETL, catalog writes, flip_dra_public):
+            # SHARE ROW EXCLUSIVE blocks concurrent INSERT/UPDATE/DELETE until commit and is self-exclusive;
+            # readers are unaffected (sol R2 P2, sol PCB4 P2). Other writers wait; a writer taking these tables
+            # in another order inside one transaction can rarely deadlock with this one, and PostgreSQL aborts
+            # one side with 40P01 (that writer retries, or this load refuses and writes nothing).
+            cur.execute(LOCK_SQL, (manifest["dra"]["id"],))
+            for table in APPLY_LOCK_TABLES:
+                cur.execute(f"LOCK TABLE matrix_map.{table} IN SHARE ROW EXCLUSIVE MODE")
             cur.execute("SELECT 1 FROM matrix_map.dras WHERE id = %s FOR UPDATE", (manifest["dra"]["id"],))
-            # Serialize the duplicate screen with every other measurement writer (BN-RRM ETL included):
-            # SHARE ROW EXCLUSIVE blocks concurrent INSERT/UPDATE/DELETE on measurements until commit and is
-            # self-exclusive; readers are unaffected (sol R2 P2).
-            cur.execute("LOCK TABLE matrix_map.measurements IN SHARE ROW EXCLUSIVE MODE")
-            ovl = overlap_recheck(cur, recheck, manifest)  # under the lock, before any insert
+            ovl = overlap_recheck(cur, recheck, manifest)  # under the locks, before any insert
             snap = read_snapshot(cur, manifest, ns, lock=True)
             plan = build_plan(export, export_sha256, manifest, snap)
             if plan.sha256() != approved_plan_sha256:
                 raise PlanError(f"live plan {plan.sha256()} != approved {approved_plan_sha256}; nothing written")
-            summary = apply_plan(cur, plan, manifest, export_sha256, snap, overlap_substantive_sha256=ovl)
+            summary = apply_plan(cur, plan, manifest, export_sha256, snap, overlap_substantive_sha256=ovl,
+                                 preflight=preflight)
         conn.commit()
     except Exception:
         conn.rollback()
@@ -328,9 +547,13 @@ def run(conn, export: dict, export_sha256: str, manifest: dict, *, apply: bool =
         conn.rollback()
         conn.set_session(readonly=False)
     c = after.counts()
+    s = summary["counts"]
     readback_ok = (c["samples_insert"] == 0 and c["events_insert"] == 0 and c["measurements_insert"] == 0
-                   and not c["create_dra"] and c["pre_existing_matched"] == summary["counts"]["measurements_insert"]
-                   + summary["counts"]["pre_existing_matched"] and content_after == summary["dra_content_sha256"])
+                   and not c["create_dra"] and c["pre_existing_matched"] == s["measurements_insert"]
+                   + s["pre_existing_matched"] and content_after == summary["dra_content_sha256"]
+                   # N1: every written position replays exactly; nothing left to insert or correct.
+                   and c["positions_insert"] == 0 and c["positions_update"] == 0
+                   and c["positions_matched"] == s["positions_insert"] + s["positions_matched"] + s["positions_update"])
     if not readback_ok:
         raise PostCommitReadbackError(f"data COMMITTED; readback mismatch: {c}")
     return {"mode": "apply", **summary, "readback": {"ok": True, "replay_counts": c}}
@@ -407,8 +630,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "validate":
         ok = manifest["export_sha256"] == export_sha
         unbound = unbound_mapped_occurrences(export, manifest)
+        kinds: dict[str, int] = {}
+        for r in export["records"]:
+            k = kind_of(r, export, manifest)[0]
+            kinds[k] = kinds.get(k, 0) + 1
         print(json.dumps({"mode": "validate", "export_sha256": export_sha, "export_sha_matches_manifest": ok,
-                          "unbound_mapped_occurrences": len(unbound)}))
+                          "unbound_mapped_occurrences": len(unbound), "kinds": dict(sorted(kinds.items())),
+                          "unused_bindings": len(unused_bindings(export, manifest))}))
         return 0 if ok and not unbound else 2
     verify_code_identity(manifest["loader_git_sha"])  # before reading any credential or database
     if args.overlap_recheck is None:
@@ -443,3 +671,10 @@ if __name__ == "__main__":
     except PlanError as exc:
         print(f"REFUSED (nothing written): {exc}", file=sys.stderr)
         sys.exit(3)
+    except Exception as exc:  # noqa: BLE001
+        # N1 10.4: a lock timeout (55P03) or a deadlock (40P01) inside apply rolled the transaction back.
+        if getattr(exc, "pgcode", None) in LOCK_REFUSAL_SQLSTATES:
+            print(f"REFUSED (nothing written; SQLSTATE {exc.pgcode} {LOCK_REFUSAL_SQLSTATES[exc.pgcode]}): "
+                  "retry when the concurrent matrix_map writer has finished", file=sys.stderr)
+            sys.exit(3)
+        raise

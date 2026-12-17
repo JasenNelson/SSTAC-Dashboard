@@ -15,6 +15,7 @@ import { createClient } from '@/components/supabase-client';
 import { useMatrixMapReleaseControlStore } from '@/stores/matrix-map/releaseControlStore';
 import { useMatrixMapSelectionStore } from '@/stores/matrix-map/selectionStore';
 import { useMatrixMapMeasurementStore } from '@/stores/matrix-map/measurementStore';
+import { useMatrixMapCoverageStore } from '@/stores/matrix-map/coverageStore';
 
 // Error statuses that indicate a transient network or server blip.
 // On these errors we must NOT null-out the session -- the user is likely
@@ -102,6 +103,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (prev !== null && prev !== nextId) {
       useMatrixMapSelectionStore.getState().clearSampleSelection();
       useMatrixMapMeasurementStore.getState().clear();
+      useMatrixMapCoverageStore.getState().clear();
     }
   }, []);
 

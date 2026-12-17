@@ -37,6 +37,9 @@ import {
   type RowsReleaseState,
 } from '@/lib/matrix-map/s8-release';
 import { useMatrixMapReleaseControlStore } from '@/stores/matrix-map/releaseControlStore';
+import { useMatrixMapCoverageStore } from '@/stores/matrix-map/coverageStore';
+import { MatrixMapCoverageView } from './MatrixMapCoverageView';
+import { useCoverageSync } from './useCoverageSync';
 
 const PAGE_SIZE = 100;
 const EMPTY_RELEASE_MAP: Record<string, ReleaseControlledDra> = {};
@@ -147,6 +150,8 @@ export function MatrixMapRightPanel({
   const [isSubstancePickerOpen, setIsSubstancePickerOpen] = useState(false);
   const [activeRowKey, setActiveRowKey] = useState<string | null>(null);
   const [isFiltersExpanded, setIsFiltersExpanded] = useState(false);
+  // N1: Measurements / Coverage switch. Coverage is a separate view of source positions.
+  const [viewMode, setViewMode] = useState<'measurements' | 'coverage'>('measurements');
 
   const selectedIdKey = selectedSampleIds.join('|');
   const selectedIdsForFetch = useMemo(
@@ -157,6 +162,19 @@ export function MatrixMapRightPanel({
   // S8: refetch whenever a release-control load settles, so rows of a DRA that was soft-deleted or
   // unpublished meanwhile disappear instead of lingering with a stale (ordinary) release label.
   const releaseSettledSeq = useMatrixMapReleaseControlStore((s) => s.settledSeq);
+  const coverageAvailability = useMatrixMapCoverageStore((s) => s.availability);
+  const coverageStatus = useMatrixMapCoverageStore((s) => s.status);
+  const coveragePayload = useMatrixMapCoverageStore((s) => s.payload);
+  const coverageScope = useMatrixMapCoverageStore((s) => s.scope);
+  // The switch exists only when the coverage RPC exists ('absent' = migration not applied: the
+  // panel then behaves exactly as before). Shown only after a successful probe/call; never while
+  // availability is unknown or absent, not even for an over-cap selection.
+  const coverageSwitchVisible = coverageAvailability === 'present';
+  const coverageMode = viewMode === 'coverage' && coverageSwitchVisible;
+  const { expectedKey: coverageExpectedKey, expectedScope: coverageExpectedScope } = useCoverageSync(
+    selectedSampleIds,
+    coverageMode,
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -303,6 +321,20 @@ export function MatrixMapRightPanel({
     [filterState, matchingSampleIds, matchingSampleIdsReady, selectedSampleIds],
   );
 
+  // Measurements-view hint: only after a SUCCESSFUL coverage call for the current scope, from the
+  // server's samples_with_positions; absent on any error or while loading.
+  const samplesWithPositionsButNoRows = useMemo(() => {
+    if (coverageMode || coverageStatus !== 'ok' || !coveragePayload) return 0;
+    if (coverageExpectedScope === null || coverageScope !== coverageExpectedScope) return 0;
+    if (isLoading || errorMessage) return 0;
+    const withRows = new Set(rows.map((row) => row.sample_id));
+    const selected = new Set(selectedSampleIds);
+    return coveragePayload.samples_with_positions.filter((id) => selected.has(id) && !withRows.has(id)).length;
+  }, [
+    coverageExpectedScope, coverageMode, coveragePayload, coverageScope, coverageStatus,
+    errorMessage, isLoading, rows, selectedSampleIds,
+  ]);
+
   return (
     <div className="h-full w-full min-w-0 flex flex-col">
       <div className="flex items-start justify-between gap-3 border-b border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-900/50">
@@ -331,6 +363,7 @@ export function MatrixMapRightPanel({
       </div>
 
       <div className="flex-1 min-h-0 overflow-hidden p-4 flex flex-col gap-3">
+        {!coverageMode && (
         <div className="shrink-0">
           <FilterControls
             filterState={filterState}
@@ -348,6 +381,7 @@ export function MatrixMapRightPanel({
             onToggleExpand={() => setIsFiltersExpanded(!isFiltersExpanded)}
           />
         </div>
+        )}
 
         {selectedSampleIds.length === 0 ? (
           <div
@@ -364,7 +398,50 @@ export function MatrixMapRightPanel({
         ) : (
           <div className="flex flex-1 min-h-0 flex-col gap-3">
 
-            {hiddenSelectedSampleIds.length > 0 && activeFilters && (
+            {coverageSwitchVisible && (
+              <div
+                role="group"
+                aria-label="Workbench view"
+                data-testid="matrix-map-view-switch"
+                className="flex shrink-0 gap-1"
+              >
+                {(['measurements', 'coverage'] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    aria-pressed={(mode === 'coverage') === coverageMode}
+                    onClick={() => setViewMode(mode)}
+                    className={cn(
+                      'rounded-md border px-3 py-1 text-xs font-semibold',
+                      (mode === 'coverage') === coverageMode
+                        ? 'border-blue-500 bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-200'
+                        : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300',
+                    )}
+                  >
+                    {mode === 'coverage' ? 'Coverage' : 'Measurements'}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {coverageMode && (
+              <MatrixMapCoverageView
+                expectedKey={coverageExpectedKey}
+                sampleIds={selectedSampleIds}
+                isAdmin={isAdmin}
+              />
+            )}
+
+            {!coverageMode && samplesWithPositionsButNoRows > 0 && (
+              <p
+                data-testid="matrix-map-coverage-hint"
+                className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 dark:border-slate-700 dark:bg-slate-900/30 dark:text-slate-300"
+              >
+                This sample has recorded source positions but no measurements; see Coverage.
+              </p>
+            )}
+
+            {!coverageMode && hiddenSelectedSampleIds.length > 0 && activeFilters && (
               <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
                 <p>
                   {hiddenSelectedSampleIds.length} selected {hiddenSelectedSampleIds.length === 1 ? 'sample is' : 'samples are'} outside the active filters.
@@ -388,7 +465,7 @@ export function MatrixMapRightPanel({
               </div>
             )}
 
-            {isAdmin && (
+            {isAdmin && !coverageMode && (
               <div className="space-y-2">
                 <button
                   type="button"
@@ -416,7 +493,7 @@ export function MatrixMapRightPanel({
               </div>
             )}
 
-            {isLoading ? (
+            {coverageMode ? null : isLoading ? (
               <div className="rounded-lg border border-slate-200 p-4 text-xs text-slate-500 dark:border-slate-700 dark:text-slate-400">
                 Loading measurements...
               </div>

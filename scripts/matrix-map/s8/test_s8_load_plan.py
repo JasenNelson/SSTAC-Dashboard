@@ -5,6 +5,7 @@ import copy
 import pathlib
 import sys
 import unittest
+from decimal import Decimal
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from s8_load_plan import BASIS_NOTE, PlanError, Snapshot, build_plan, loads_strict  # noqa: E402
@@ -31,16 +32,24 @@ def _event(key: str, station: str, iso: str | None, sample: str, lab: str, basis
             "depth_reference": "below ground surface"}
 
 
+# Synthetic source columns: one physical column per analyte (N1 label rule: one printed label per column).
+COLUMN = {"AN-A": 1, "AN-B": 2, "AN-UNMAPPED": 3}
+
+
 def _rec(occ: str, ev: str, analyte: str, role: str, number: str | None, origin: str = "S8_NEW",
-         line: int = 1) -> dict:
+         line: int = 1, page: int = 1, table: str = "T1", col: int | None = None) -> dict:
+    # N1 13.1: one occurrence per source cell, so the row index follows the synthetic line number.
     r = {"occurrence_id": occ, "event_key": ev, "analyte_id": analyte, "printed_analyte": f"Analyte {analyte}",
          "role": role, "original_role": {"POINT": "MEASUREMENT", "BOUND": "BOUND",
                                          "NOT_ANALYZED": "NOT_ANALYZED"}[role],
          "origin": origin, "adjudication_ref": f"ADJ-{occ}", "candidate_id": f"cand-{occ}",
          "candidate_input": "synthetic_candidate", "original_line_number": line,
          "original_line_sha256": "d" * 64,
-         "source_position": {"page": 1, "table": "T1", "row_index": 0, "physical_column_index": 0}}
-    if role != "NOT_ANALYZED":
+         "source_position": {"page": page, "table": table, "row_index": line,
+                             "physical_column_index": COLUMN.get(analyte, 9) if col is None else col}}
+    if role == "NOT_ANALYZED":
+        r["printed_text"] = "NA"  # N1 9.5: verbatim printed text of a not-analyzed record
+    else:
         r.update(unit="mg/kg", number=number, printed_text=("<" if role == "BOUND" else "") + str(number))
     if role == "BOUND":
         r["bound_kind"] = "LESS_THAN"
@@ -127,9 +136,15 @@ def loaded_state(plan) -> dict:
     events = {e["source_event_key"]: {"event_date": e["event_date"], "depth_min_m": e["depth_min_m"],
                                        "depth_max_m": e["depth_max_m"], "source_station_key": e["source_station_key"]}
               for e in plan.events}
+    # N1: positions as read_snapshot projects them (a MEASURED position links its measurement's key).
+    positions = {}
+    for p in list(plan.positions) + list(plan.positions_update):
+        row = copy.deepcopy(p)
+        row["measurement_occurrence"] = p["source_occurrence_id"] if p["position_kind"] == "MEASURED" else None
+        positions[p["source_occurrence_id"]] = row
     # After a first load the dedicated DRA exists: a replay never creates it again.
     return dict(dra=dict(LIVE_DRA), existing_occurrences=occ, existing_station_keys=stations,
-                existing_event_keys=events)
+                existing_event_keys=events, existing_positions=positions)
 
 
 class PlannerTests(unittest.TestCase):
@@ -140,8 +155,12 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(c["na_coverage"], 1)
         self.assertTrue(p.create_dra)
         reasons = {d["occurrence"].split(":")[1]: d["reason"] for d in p.deferred}
-        self.assertEqual(reasons, {"R4": "NO_SOURCE_BACKED_EXACT_DATE",
+        # N1 13.3: an NA record without na_record_permission_ref is in na_coverage AND deferred.
+        self.assertEqual(reasons, {"R3": "NA_PERMISSION_ABSENT", "R4": "NO_SOURCE_BACKED_EXACT_DATE",
                                    "R5": "LOCATION_NOT_AUTHENTICATED_A2A_OUT_OF_SCOPE"})
+        # Every planned measurement has its MEASURED source position; nothing else is a position here.
+        self.assertEqual([(x["source_occurrence_id"], x["position_kind"]) for x in p.positions],
+                         [(f"{NS}:R1", "MEASURED"), (f"{NS}:R2", "MEASURED")])
         self.assertEqual([r["reason"] for r in p.rejected], ["UNMAPPED_ANALYTE"])
         bound = next(m for m in p.measurements if m["censored"])
         self.assertEqual((bound["qualifier"], bound["detection_limit"], bound["value"], bound["raw_value"]),
@@ -424,11 +443,18 @@ class PlannerTests(unittest.TestCase):
         st = loaded_state(build_plan(export(), EXPORT_SHA, manifest(), snap()))
         e = export()
         r2 = next(r for r in e["records"] if r["occurrence_id"] == "R2")
-        r2.update(role="NOT_ANALYZED", original_role="NOT_ANALYZED", number=None)
-        for k in ("printed_text", "unit"):
-            r2.pop(k)
-        with self.assertRaises(PlanError):
-            build_plan(e, EXPORT_SHA, manifest(), snap(**st))
+        r2.update(role="NOT_ANALYZED", original_role="NOT_ANALYZED", number=None, printed_text="NA")
+        r2.pop("unit")
+        m = manifest()
+        del m["occurrence_bindings"]["R2"]  # an NA record takes no measurement binding
+        with self.assertRaisesRegex(PlanError, "no longer authorized"):
+            build_plan(e, EXPORT_SHA, m, snap(**st))
+        # The same holds when NA coverage is permitted: the loaded MEASURED position (and measurement) is never
+        # silently turned into a NOT_ANALYZED position.
+        e["approvals"].update(d1_destination_ref="D1", na_record_permission_ref="NA-PERM")
+        m.update(d1_destination_ref="D1", na_record_permission_ref="NA-PERM")
+        with self.assertRaisesRegex(PlanError, "no longer authorized|differs from the current interchange"):
+            build_plan(e, EXPORT_SHA, m, snap(**st))
 
     def test_corrected_export_dropping_loaded_key_is_refused(self):
         st = loaded_state(build_plan(export(), EXPORT_SHA, manifest(), snap()))
@@ -539,11 +565,14 @@ class BindingTests(unittest.TestCase):
         m["occurrence_bindings"]["R1"]["route_to_key"] = "synthetic_b"
         with self.assertRaisesRegex(PlanError, "route_to_key"):
             build_plan(export(), EXPORT_SHA, m, snap())
-        # Checked for every bound record, also one that is deferred this time (R5: located station).
+        # N1 contract 11.2 (supersedes the C1-era rule "checked for every bound record, also one that is deferred"):
+        # a binding on a record that is DEFERRED this time (R5: located station) writes nothing, so it is accepted and
+        # reported unused, even with a mismatched route; it is validated again whenever the record becomes loadable.
         m = manifest()
         m["occurrence_bindings"]["R5"] = _bind("R5", "synthetic_b")
-        with self.assertRaisesRegex(PlanError, "route_to_key"):
-            build_plan(export(), EXPORT_SHA, m, snap())
+        p = build_plan(export(), EXPORT_SHA, m, snap())
+        self.assertIn(f"{NS}:R5", p.unused_bindings)
+        self.assertNotIn(f"{NS}:R5", [x["source_occurrence_id"] for x in p.measurements])
         m["occurrence_bindings"]["R5"] = _bind("R5", "synthetic_a")
         self.assertTrue(build_plan(export(), EXPORT_SHA, m, snap()).measurements)
 
@@ -590,13 +619,24 @@ class BindingTests(unittest.TestCase):
                 man_path = pathlib.Path(td) / "manifest.json"
                 man_path.write_text(_json.dumps(m), encoding="utf-8")
                 with self.subTest(drop=drop), contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(s8_aquatic_load.main(["--export", str(exp_path), "--manifest", str(man_path),
-                                                           "--mode", "validate"]), want)
+                    argv = ["--export", str(exp_path), "--manifest", str(man_path), "--mode", "validate"]
+                    if drop:   # a mapped MEASURED record without its binding: refused whole (CLI exit 3)
+                        with self.assertRaisesRegex(PlanError, "without a per-occurrence binding"):
+                            s8_aquatic_load.main(argv)
+                    else:
+                        self.assertEqual(s8_aquatic_load.main(argv), want)
+        from s8_load_plan import unused_bindings
         m = manifest()
-        # R4/R5 are deferred but mapped, so they need bindings; R6 is unmapped and R3 NOT_ANALYZED, so they do not.
-        self.assertEqual(unbound_mapped_occurrences(export(), m), ["R4", "R5"])
+        # N1 11.2 (supersedes the pre-N1 rule that every MAPPED record needed a binding): a binding is required
+        # only for records whose kind_of() is MEASURED. R4/R5 are DEFERRED (undated event / located station), so
+        # their bindings are optional and unused; R6 is unmapped and R3 NOT_ANALYZED, so they need none either.
+        self.assertEqual(unbound_mapped_occurrences(export(), m), [])
+        del m["occurrence_bindings"]["R2"]
+        self.assertEqual(unbound_mapped_occurrences(export(), m), ["R2"])   # MEASURED + mapped + unbound
+        m = manifest()
         m["occurrence_bindings"].update(R4=_bind("R4", "synthetic_a"), R5=_bind("R5", "synthetic_a"))
         self.assertEqual(unbound_mapped_occurrences(export(), m), [])
+        self.assertEqual(unused_bindings(export(), m), ["R4", "R5"])         # accepted, unused, reported
 
     def test_hex_pins_refuse_trailing_newline(self):
         for key, val in (("overlap_fresh_snapshot_sha256", "e" * 64 + "\n"), ("loader_git_sha", "0" * 40 + "\n")):
@@ -610,17 +650,29 @@ class BindingTests(unittest.TestCase):
             build_plan(export(), EXPORT_SHA, m, snap())
 
     def test_not_analyzed_never_bound(self):
-        m = manifest()
+        # A measurement-style binding on a NOT_ANALYZED record that WILL be written (NA permission present) is refused
+        # (9.6: only display_only is accepted) ...
+        e, m = with_refs(export(), manifest(), na=True)
         m["occurrence_bindings"]["R3"] = _bind("R3", "synthetic_a")
         with self.assertRaisesRegex(PlanError, "NOT_ANALYZED"):
-            build_plan(export(), EXPORT_SHA, m, snap())
+            build_plan(e, EXPORT_SHA, m, snap())
+        # ... while without NA permission the record is DEFERRED (N1 contract 11.2): accepted, unused, never a measurement.
+        m2 = manifest()
+        m2["occurrence_bindings"]["R3"] = _bind("R3", "synthetic_a")
+        p = build_plan(export(), EXPORT_SHA, m2, snap())
+        self.assertIn(f"{NS}:R3", p.unused_bindings)
+        self.assertNotIn(f"{NS}:R3", [x["source_occurrence_id"] for x in p.measurements])
 
     def test_missing_binding_rejects_only_that_row(self):
+        # N1 (codex sol P2; contract 11.2/14.1) supersedes the C1-era partial rejection: a mapped MEASURED record
+        # without its own binding refuses the WHOLE operation; nothing is partially loaded.
         m = manifest()
         del m["occurrence_bindings"]["R2"]
-        p = build_plan(export(), EXPORT_SHA, m, snap())
-        self.assertEqual([m_["source_occurrence_id"].split(":")[1] for m_ in p.measurements], ["R1"])
-        self.assertIn({"occurrence": f"{NS}:R2", "reason": "MAPPING_REF_MISSING"}, p.rejected)
+        with self.assertRaisesRegex(PlanError, "without a per-occurrence binding"):
+            build_plan(export(), EXPORT_SHA, m, snap())
+        from s8_load_plan import validate_bindings
+        with self.assertRaisesRegex(PlanError, "without a per-occurrence binding"):
+            validate_bindings(export(), m)
 
     def test_invalid_bindings_refused(self):
         variants = (lambda b: b.clear(), lambda b: b.update(R9=_bind("R9", "synthetic_a")),
@@ -659,6 +711,536 @@ class BindingTests(unittest.TestCase):
                 build_plan(export(), EXPORT_SHA, m, snap())
 
 
+D1_REF = "AQ-D1#NA_COVERAGE"
+NA_REF = "AQ-NA-PERM-1"
+PT_REF = "AQ-PRINTED-THRESHOLD-1"
+
+
+def with_refs(e: dict, m: dict, na: bool = True, pt: bool = False, d1: bool = True) -> tuple[dict, dict]:
+    """N1 refs carried in the interchange approvals and mirrored (equal) in the manifest. When the fixture bound
+    R1 becomes PRINTED_LESS_THAN (threshold ref, bounds not authorized), its measurement binding is dropped:
+    such a record accepts only a display_only binding (9.6)."""
+    if pt and not m["bound_semantics"]["load_bounds_authorized"]:
+        m["occurrence_bindings"].pop("R1", None)
+    for k, on, v in (("d1_destination_ref", d1, D1_REF), ("na_record_permission_ref", na, NA_REF),
+                     ("printed_threshold_representation_ref", pt, PT_REF)):
+        if on:
+            e["approvals"][k] = v
+            m[k] = v
+    return e, m
+
+
+def kinds_of(plan) -> dict:
+    return {p["source_occurrence_id"].split(":")[1]: p["position_kind"] for p in plan.positions}
+
+
+def na_only_packet(n: int = 2) -> tuple[dict, dict]:
+    """Positions-only source-local packet (14.1): NA records only, empty catalog inputs."""
+    e = export()
+    e["records"] = [_rec(f"N{i}", "EV-1", "AN-A", "NOT_ANALYZED", None, line=20 + i) for i in range(n)]
+    m = manifest()
+    m.update(substance_map={}, occurrence_bindings={}, catalog_mapping_ref=None)
+    return with_refs(e, m, na=True)
+
+
+def plt_only_packet() -> tuple[dict, dict]:
+    e = export()
+    e["records"] = [_rec("P1", "EV-1", "AN-A", "BOUND", "0.050", line=30),
+                    _rec("P2", "EV-1", "AN-B", "BOUND", "1.5", line=31)]
+    m = manifest(bounds=False)
+    m.update(substance_map={}, occurrence_bindings={}, catalog_mapping_ref=None)
+    return with_refs(e, m, na=False, pt=True)
+
+
+class CoverageTests(unittest.TestCase):
+    """N1 coverage contract r14 planner rules (sections 6, 7, 9.5-9.7, 10.6, 11.2, 12.1, 12.5, 13.1-13.3, 14.1).
+    Synthetic only; each rule is tested from both sides where a passing side exists."""
+
+    # --- kind_of: deferral first, refs gate only their kinds -----------------------------------------
+    def test_deferral_is_decided_before_kind(self):
+        from s8_load_plan import kind_of
+        e, m = with_refs(export(), manifest(bounds=False), na=True, pt=True)
+        e["records"] += [_rec("NA2", "EV-2", "AN-A", "NOT_ANALYZED", None, line=40),   # undated event
+                         _rec("NA3", "EV-3", "AN-A", "NOT_ANALYZED", None, line=41),   # located station
+                         _rec("B2", "EV-2", "AN-A", "BOUND", "0.2", line=42)]
+        rec = {r["occurrence_id"]: r for r in e["records"]}
+        self.assertEqual(kind_of(rec["NA2"], e, m), ("DEFERRED", "NO_SOURCE_BACKED_EXACT_DATE"))
+        self.assertEqual(kind_of(rec["NA3"], e, m), ("DEFERRED", "LOCATION_NOT_AUTHENTICATED_A2A_OUT_OF_SCOPE"))
+        self.assertEqual(kind_of(rec["B2"], e, m), ("DEFERRED", "NO_SOURCE_BACKED_EXACT_DATE"))
+        # Two-sided: the same kinds on a loadable event become positions.
+        self.assertEqual(kind_of(rec["R3"], e, m), ("NOT_ANALYZED", None))
+        self.assertEqual(kind_of(rec["R1"], e, m), ("PRINTED_LESS_THAN", None))
+        p = build_plan(e, EXPORT_SHA, m, snap())
+        self.assertEqual(kinds_of(p), {"R1": "PRINTED_LESS_THAN", "R2": "MEASURED", "R3": "NOT_ANALYZED"})
+        deferred = {d["occurrence"].split(":")[1]: (d["reason"], d["role"]) for d in p.deferred}
+        self.assertEqual(deferred["NA2"], ("NO_SOURCE_BACKED_EXACT_DATE", "NOT_ANALYZED"))
+        self.assertEqual(deferred["NA3"], ("LOCATION_NOT_AUTHENTICATED_A2A_OUT_OF_SCOPE", "NOT_ANALYZED"))
+        self.assertEqual(deferred["B2"], ("NO_SOURCE_BACKED_EXACT_DATE", "BOUND"))
+        self.assertEqual(sorted(x.split(":")[1] for x in p.na_coverage), ["NA2", "NA3", "R3"])
+
+    def test_refs_gate_only_their_kinds(self):
+        # NA permission only: NA becomes a position, the unauthorized bound stays deferred.
+        e, m = with_refs(export(), manifest(bounds=False), na=True, pt=False)
+        p = build_plan(e, EXPORT_SHA, m, snap())
+        self.assertEqual(kinds_of(p), {"R2": "MEASURED", "R3": "NOT_ANALYZED"})
+        self.assertIn({"occurrence": f"{NS}:R1", "reason": "BOUND_B4_OR_DISPOSITION_UNRESOLVED", "role": "BOUND"},
+                      p.deferred)
+        # Threshold permission only: the bound becomes PRINTED_LESS_THAN, NA stays deferred (13.3).
+        e, m = with_refs(export(), manifest(bounds=False), na=False, pt=True)
+        p = build_plan(e, EXPORT_SHA, m, snap())
+        self.assertEqual(kinds_of(p), {"R1": "PRINTED_LESS_THAN", "R2": "MEASURED"})
+        self.assertIn({"occurrence": f"{NS}:R3", "reason": "NA_PERMISSION_ABSENT", "role": "NOT_ANALYZED"},
+                      p.deferred)
+        self.assertEqual(p.na_coverage, [f"{NS}:R3"])
+        # B4 ESTABLISHED + load_bounds_authorized wins over the threshold ref: a measurement, not a position.
+        e, m = with_refs(export(), manifest(bounds=True), na=False, pt=True)
+        self.assertEqual(kinds_of(build_plan(e, EXPORT_SHA, m, snap())), {"R1": "MEASURED", "R2": "MEASURED"})
+        # No refs (pre-N1 inputs): exactly today's rows, plus their MEASURED positions.
+        p = build_plan(export(), EXPORT_SHA, manifest(), snap())
+        self.assertEqual(kinds_of(p), {"R1": "MEASURED", "R2": "MEASURED"})
+        self.assertEqual(p.inputs["na_record_permission_ref"], None)
+        self.assertEqual(p.inputs["d1_destination_ref"], None)
+
+    def test_refs_are_mirrored_and_need_the_destination_ref(self):
+        e, m = with_refs(export(), manifest(), na=True, d1=False)
+        with self.assertRaisesRegex(PlanError, "d1_destination_ref"):
+            build_plan(e, EXPORT_SHA, m, snap())
+        for side in ("manifest", "interchange"):
+            e, m = with_refs(export(), manifest(), na=True)
+            if side == "manifest":
+                m.pop("na_record_permission_ref")
+            else:
+                e["approvals"]["na_record_permission_ref"] = "AQ-NA-OTHER"
+            with self.subTest(side=side), self.assertRaisesRegex(PlanError, "does not match the manifest"):
+                build_plan(e, EXPORT_SHA, m, snap())
+        e, m = with_refs(export(), manifest(), na=True)
+        e["approvals"]["na_record_permission_ref"] = m["na_record_permission_ref"] = "  "
+        with self.assertRaisesRegex(PlanError, "non-blank"):
+            build_plan(e, EXPORT_SHA, m, snap())
+        e, m = with_refs(export(), manifest(), na=True)
+        p = build_plan(e, EXPORT_SHA, m, snap())
+        self.assertEqual((p.inputs["d1_destination_ref"], p.inputs["na_record_permission_ref"],
+                          p.inputs["printed_threshold_representation_ref"]), (D1_REF, NA_REF, None))
+
+    # --- parents, invariant, backfill ----------------------------------------------------------------
+    def test_not_analyzed_position_never_carries_a_unit(self):
+        """P3-7: an NA record whose interchange row carries a unit still plans printed_unit NULL (the unit belongs
+        to no value). Two-sided: a PRINTED_LESS_THAN record's unit is kept."""
+        e, m = with_refs(export(), manifest(bounds=False), na=True, pt=True)
+        rec = _rec("NU1", "EV-1", "AN-B", "NOT_ANALYZED", None, line=60)
+        rec["unit"] = "mg/kg"
+        e["records"].append(rec)
+        p = build_plan(e, EXPORT_SHA, m, snap())
+        rows = {x["source_occurrence_id"].split(":")[1]: x for x in p.positions}
+        self.assertEqual((rows["NU1"]["position_kind"], rows["NU1"]["printed_unit"], rows["NU1"]["printed_threshold"]),
+                         ("NOT_ANALYZED", None, None))
+        self.assertEqual((rows["R1"]["position_kind"], rows["R1"]["printed_unit"]), ("PRINTED_LESS_THAN", "mg/kg"))
+
+    def test_na_only_event_creates_parents(self):
+        e, m = with_refs(export(), manifest(), na=True)
+        e["stations"].append({"station_key": "ST-4", "station_label": "Synthetic 4", "location": {"state": "unlocated"}})
+        e["events"].append(_event("EV-4", "ST-4", "2009-03-01", "S-4", "L-4"))
+        e["records"].append(_rec("R8", "EV-4", "AN-A", "NOT_ANALYZED", None, line=8))
+        p = build_plan(e, EXPORT_SHA, m, snap())
+        self.assertIn(f"{NS}:ST-4", [s["source_station_key"] for s in p.samples])
+        r8 = next(x for x in p.positions if x["source_occurrence_id"] == f"{NS}:R8")
+        self.assertIn(r8["source_event_key"], [ev["source_event_key"] for ev in p.events])
+        self.assertEqual((r8["printed_text"], r8["printed_threshold"], r8["printed_unit"], r8["substance_key"]),
+                         ("NA", None, None, None))
+        # Two-sided: without the NA permission the NA-only event creates nothing.
+        e2 = copy.deepcopy(e)
+        m2 = copy.deepcopy(m)
+        for k in ("na_record_permission_ref", "d1_destination_ref"):
+            e2["approvals"].pop(k)
+            m2.pop(k)
+        p2 = build_plan(e2, EXPORT_SHA, m2, snap())
+        self.assertNotIn(f"{NS}:ST-4", [s["source_station_key"] for s in p2.samples])
+        # A positions-only operation may create the DRA (at least one position is inserted) ...
+        e3, m3 = na_only_packet()
+        p3 = build_plan(e3, EXPORT_SHA, m3, snap())
+        self.assertTrue(p3.create_dra)
+        self.assertEqual((len(p3.measurements), len(p3.positions)), (0, 2))
+        # ... but never an empty one.
+        for k in ("na_record_permission_ref", "d1_destination_ref"):
+            e3["approvals"].pop(k)
+            m3.pop(k)
+        with self.assertRaisesRegex(PlanError, "no loadable measurements or source positions"):
+            build_plan(e3, EXPORT_SHA, m3, snap())
+
+    def test_measured_position_invariant(self):
+        from s8_load_plan import _assert_plan_invariants
+        p = build_plan(export(), EXPORT_SHA, manifest(), snap())
+        self.assertEqual(sorted(x["source_occurrence_id"] for x in p.positions if x["position_kind"] == "MEASURED"),
+                         sorted(x["source_occurrence_id"] for x in p.measurements))
+        for x in p.positions:
+            m = next(mm for mm in p.measurements if mm["source_occurrence_id"] == x["source_occurrence_id"])
+            self.assertEqual((x["substance_key"], x["source_origin"], x["source_adjudication_ref"],
+                              x["release_disposition_ref"], x["source_event_key"]),
+                             (m["substance_key"], m["source_origin"], m["source_adjudication_ref"],
+                              m["release_disposition_ref"], m["source_event_key"]))
+        r2 = next(x for x in p.positions if x["source_occurrence_id"].endswith(":R2"))
+        self.assertEqual(r2["interpretation_ref"], f"s7_interp (derivative line sha256 {'e' * 64})")  # REUSED_S7
+        for mutate in (lambda q: q.positions.pop(0),                                      # a measurement unpositioned
+                       lambda q: q.positions.append(dict(q.positions[0])),               # two positions, one key
+                       lambda q: q.positions[0].update(substance_key="synthetic_b"),     # substance differs
+                       lambda q: q.positions[0].update(source_adjudication_ref="X")):    # provenance differs
+            q = build_plan(export(), EXPORT_SHA, manifest(), snap())
+            mutate(q)
+            with self.subTest(mutate=mutate), self.assertRaisesRegex(PlanError, "invariant"):
+                _assert_plan_invariants(q)
+
+    def test_backfill_of_loaded_measurements_without_positions(self):
+        first = build_plan(export(), EXPORT_SHA, manifest(), snap())
+        st = loaded_state(first)
+        st["existing_positions"] = {}   # loaded before the migration (C1 / PCB4)
+        p = build_plan(export(), EXPORT_SHA, manifest(), snap(**st))
+        c = p.counts()
+        self.assertEqual((c["measurements_insert"], c["pre_existing_matched"], c["positions_insert_measured"],
+                          c["positions_matched"], c["samples_insert"], c["events_insert"]), (0, 2, 2, 0, 0, 0))
+        # Once backfilled, a replay adds nothing.
+        q = build_plan(export(), EXPORT_SHA, manifest(), snap(**loaded_state(first)))
+        self.assertEqual((q.counts()["positions_insert"], q.counts()["positions_matched"]), (0, 2))
+
+    # --- replay / stale -------------------------------------------------------------------------------
+    def test_position_replay_matches_and_stale_refuses(self):
+        e, m = with_refs(export(), manifest(bounds=False), na=True, pt=True)
+        first = build_plan(e, EXPORT_SHA, m, snap())
+        self.assertEqual(kinds_of(first), {"R1": "PRINTED_LESS_THAN", "R2": "MEASURED", "R3": "NOT_ANALYZED"})
+        st = loaded_state(first)
+        replay = build_plan(e, EXPORT_SHA, m, snap(**st))
+        c = replay.counts()
+        self.assertEqual((c["positions_insert"], c["positions_matched"], c["positions_update"],
+                          c["samples_insert"], c["events_insert"]), (0, 3, 0, 0, 0))
+        self.assertEqual(replay.positions_matched, [{"occurrence": f"{NS}:R1", "position_kind": "PRINTED_LESS_THAN"},
+                                                    {"occurrence": f"{NS}:R2", "position_kind": "MEASURED"},
+                                                    {"occurrence": f"{NS}:R3", "position_kind": "NOT_ANALYZED"}])
+        # Full-field equality: any differing field of a loaded position refuses the operation.
+        for occ, field_, value in (("R3", "printed_text", "n/a"), ("R3", "notes", "changed"),
+                                   ("R1", "printed_threshold", "0.051"), ("R2", "measurement_occurrence", None),
+                                   ("R3", "substance_key", "synthetic_a")):
+            bad = copy.deepcopy(st)
+            bad["existing_positions"][f"{NS}:{occ}"][field_] = value
+            with self.subTest(field=field_), self.assertRaisesRegex(PlanError, "differs from the current interchange"):
+                build_plan(e, EXPORT_SHA, m, snap(**bad))
+        # Numbers compare as numbers (DB numeric scale is not a difference).
+        ok = copy.deepcopy(st)
+        ok["existing_positions"][f"{NS}:R1"]["printed_threshold"] = Decimal("0.0500")
+        self.assertEqual(build_plan(e, EXPORT_SHA, m, snap(**ok)).counts()["positions_matched"], 3)
+        # A loaded position no longer authorized (NA permission withdrawn) is stale.
+        e2, m2 = with_refs(export(), manifest(bounds=False), na=False, pt=True)
+        with self.assertRaisesRegex(PlanError, "no longer authorized"):
+            build_plan(e2, EXPORT_SHA, m2, snap(**st))
+        # A loaded position whose record disappeared is stale too.
+        e3 = copy.deepcopy(e)
+        e3["records"] = [r for r in e3["records"] if r["occurrence_id"] != "R3"]
+        with self.assertRaisesRegex(PlanError, "no longer authorized"):
+            build_plan(e3, EXPORT_SHA, m, snap(**st))
+
+    def test_plan_hash_binds_positions(self):
+        e, m = with_refs(export(), manifest(), na=True)
+        base = build_plan(e, EXPORT_SHA, m, snap()).sha256()
+        e2 = copy.deepcopy(e)
+        next(r for r in e2["records"] if r["occurrence_id"] == "R3")["printed_text"] = "N/A"
+        self.assertNotEqual(base, build_plan(e2, EXPORT_SHA, m, snap()).sha256())
+        e3 = copy.deepcopy(e)
+        next(r for r in e3["records"] if r["occurrence_id"] == "R3")["source_position"]["row_index"] = 77
+        self.assertNotEqual(base, build_plan(e3, EXPORT_SHA, m, snap()).sha256())
+        self.assertNotEqual(base, build_plan(export(), EXPORT_SHA, manifest(), snap()).sha256())
+
+    # --- PRINTED_LESS_THAN ----------------------------------------------------------------------------
+    def test_printed_threshold_text_number_equality(self):
+        e, m = with_refs(export(), manifest(bounds=False), na=False, pt=True)
+        p = build_plan(e, EXPORT_SHA, m, snap())
+        r1 = next(x for x in p.positions if x["source_occurrence_id"].endswith(":R1"))
+        self.assertEqual((r1["printed_text"], r1["printed_threshold"], r1["printed_unit"], r1["substance_key"]),
+                         ("<0.050", "0.050", "mg/kg", None))
+        self.assertIn("detection-limit meaning not established", r1["notes"])
+        self.assertNotIn("detection_limit", r1)
+        for text, ok in (("< 0.05", True), ("<0.0500 ", True), ("<0.06", False), ("0.050", False),
+                         (" <0.050", False), ("<abc", False), ("<", False)):
+            e2 = copy.deepcopy(e)
+            next(r for r in e2["records"] if r["occurrence_id"] == "R1")["printed_text"] = text
+            with self.subTest(text=text):
+                if ok:
+                    self.assertTrue(build_plan(e2, EXPORT_SHA, m, snap()).positions)
+                else:
+                    with self.assertRaises(PlanError):
+                        build_plan(e2, EXPORT_SHA, m, snap())
+        # The equality is required only where the record becomes PRINTED_LESS_THAN (a deferred bound keeps
+        # today's behaviour).
+        e3 = copy.deepcopy(export())
+        e3["records"][0]["printed_text"] = "<0.06"
+        self.assertTrue(build_plan(e3, EXPORT_SHA, manifest(bounds=False), snap()).measurements)
+
+    def test_lifecycle_printed_less_than_to_measured(self):
+        e, m = with_refs(export(), manifest(bounds=False), na=False, pt=True)
+        first = build_plan(e, EXPORT_SHA, m, snap())
+        st = loaded_state(first)
+        # After B4: the same interchange records, bounds authorized -> measurement + position update.
+        e2, m2 = with_refs(export(), manifest(bounds=True), na=False, pt=True)
+        p = build_plan(e2, EXPORT_SHA, m2, snap(**st))
+        c = p.counts()
+        self.assertEqual((c["measurements_insert"], c["positions_update"], c["positions_insert"],
+                          c["positions_matched"]), (1, 1, 0, 1))
+        upd = p.positions_update[0]
+        self.assertEqual((upd["source_occurrence_id"], upd["position_kind"], upd["printed_threshold"],
+                          upd["printed_text"], upd["printed_unit"], upd["substance_key"]),
+                         (f"{NS}:R1", "MEASURED", None, "<0.050", "mg/kg", "synthetic_a"))
+        # Replay after the correction matches in full.
+        st2 = loaded_state(first)
+        st2["existing_occurrences"].update({x["source_occurrence_id"]: dict(x) for x in p.measurements})
+        st2["existing_positions"][f"{NS}:R1"] = dict(upd, measurement_occurrence=f"{NS}:R1")
+        q = build_plan(e2, EXPORT_SHA, m2, snap(**st2))
+        self.assertEqual((q.counts()["positions_update"], q.counts()["positions_matched"],
+                          q.counts()["measurements_insert"]), (0, 2, 0))
+        # Lineage must be unchanged: a different loaded line hash refuses the correction.
+        bad = copy.deepcopy(st)
+        bad["existing_positions"][f"{NS}:R1"]["original_line_sha256"] = "0" * 64
+        with self.assertRaisesRegex(PlanError, "cannot take a new measurement"):
+            build_plan(e2, EXPORT_SHA, m2, snap(**bad))
+        # A loaded NOT_ANALYZED position never becomes a measurement.
+        na = copy.deepcopy(st)
+        na["existing_positions"][f"{NS}:R1"]["position_kind"] = "NOT_ANALYZED"
+        with self.assertRaisesRegex(PlanError, "cannot take a new measurement"):
+            build_plan(e2, EXPORT_SHA, m2, snap(**na))
+
+    # --- label / table id / cell rules -----------------------------------------------------------------
+    def test_label_per_column_in_operation_and_against_loaded(self):
+        e = export()
+        e["records"].append(_rec("R9", "EV-1", "AN-A", "POINT", "0.4", line=9))
+        e["records"][-1]["printed_analyte"] = "Analyte A (other print)"
+        with self.assertRaisesRegex(PlanError, "two printed labels"):
+            build_plan(e, EXPORT_SHA, manifest(), snap())
+        e["records"][-1]["printed_analyte"] = "Analyte AN-A"   # same column, same label: accepted
+        m = manifest()
+        m["occurrence_bindings"]["R9"] = _bind("R9", "synthetic_a")
+        self.assertTrue(build_plan(e, EXPORT_SHA, m, snap()).positions)
+        st = loaded_state(build_plan(export(), EXPORT_SHA, manifest(), snap()))
+        st["existing_positions"][f"{NS}:R1"]["printed_analyte"] = "Analyte A as loaded"
+        with self.assertRaisesRegex(PlanError, "two printed labels.*already-loaded"):
+            build_plan(export(), EXPORT_SHA, manifest(), snap(**st))
+
+    def test_missing_not_analyzed_text_refused(self):
+        for bad in (None, "", "   ", 5):
+            e = export()
+            r3 = next(r for r in e["records"] if r["occurrence_id"] == "R3")
+            if bad is None:
+                r3.pop("printed_text")
+            else:
+                r3["printed_text"] = bad
+            with self.subTest(bad=bad), self.assertRaisesRegex(PlanError, "printed_text"):
+                build_plan(e, EXPORT_SHA, manifest(), snap())
+
+    def test_table_id_rule(self):
+        from s8_load_plan import source_analyte_id, source_table_id
+        import hashlib
+        tid = source_table_id(NS, 39, "Table 6")
+        self.assertEqual(tid, f"{NS}:p39:t{hashlib.sha256(b'Table 6').hexdigest()[:16]}")
+        self.assertEqual(source_analyte_id(4), "s8:col:4")
+        # The same table yields the same id across two interchanges (different occurrences, same page/label).
+        a, b = export(), export()
+        for x, occ in ((a, "C1-A"), (b, "PCB4-B")):
+            x["records"] = [_rec(occ, "EV-1", "AN-A", "POINT", "0.3", line=5, page=39, table="Table 6", col=4)]
+        ma, mb = manifest(), manifest()
+        ma["occurrence_bindings"] = {"C1-A": _bind("C1-A", "synthetic_a")}
+        mb["occurrence_bindings"] = {"PCB4-B": _bind("PCB4-B", "synthetic_a")}
+        ta = build_plan(a, EXPORT_SHA, ma, snap()).positions[0]["source_table_id"]
+        tb = build_plan(b, EXPORT_SHA, mb, snap()).positions[0]["source_table_id"]
+        self.assertEqual((ta, tb), (tid, tid))
+        # 13.1: two DIFFERENT occurrences in one cell are refused, within the operation ...
+        e = export()
+        e["records"].append(_rec("R9", "EV-1", "AN-A", "POINT", "0.4", line=1))   # R1's cell
+        with self.assertRaisesRegex(PlanError, "already holds another occurrence within the operation"):
+            build_plan(e, EXPORT_SHA, manifest(), snap())
+        # ... and against loaded positions; a replayed occurrence at its own cell is not a duplicate.
+        st = loaded_state(build_plan(export(), EXPORT_SHA, manifest(), snap()))
+        self.assertEqual(build_plan(export(), EXPORT_SHA, manifest(), snap(**st)).counts()["positions_matched"], 2)
+        e = export()
+        r1 = next(r for r in e["records"] if r["occurrence_id"] == "R1")
+        r1["occurrence_id"] = "R1-RENAMED"
+        m = manifest()
+        m["occurrence_bindings"]["R1-RENAMED"] = m["occurrence_bindings"].pop("R1")
+        with self.assertRaisesRegex(PlanError, "already holds another occurrence against already-loaded"):
+            build_plan(e, EXPORT_SHA, m, snap(**st))
+        # 13.2: labels on one page differing only by case/whitespace; typed positions.
+        e = export()
+        e["records"][1]["source_position"]["table"] = "t 1"
+        with self.assertRaisesRegex(PlanError, "differ only by case or whitespace"):
+            build_plan(e, EXPORT_SHA, manifest(), snap())
+        e["records"][1]["source_position"]["page"] = 2     # same text on another page: a different table
+        self.assertTrue(build_plan(e, EXPORT_SHA, manifest(), snap()).positions)
+        for f, v in (("page", 0), ("page", "1"), ("page", True), ("row_index", -1), ("row_index", 1.0),
+                     ("physical_column_index", None), ("table", " "), ("table", 7)):
+            e = export()
+            e["records"][0]["source_position"][f] = v
+            with self.subTest(field=f, value=v), self.assertRaisesRegex(PlanError, "source_position"):
+                build_plan(e, EXPORT_SHA, manifest(), snap())
+
+    # --- bindings (9.6, 10.6, 11.2, 12.5) --------------------------------------------------------------
+    def test_display_only_bindings(self):
+        e, m = with_refs(export(), manifest(bounds=False), na=True, pt=True)
+        m["occurrence_bindings"]["R3"] = dict(_bind("R3", "synthetic_a"), display_only=True)
+        p = build_plan(e, EXPORT_SHA, m, snap())
+        r3 = next(x for x in p.positions if x["source_occurrence_id"].endswith(":R3"))
+        self.assertEqual(r3["substance_key"], "synthetic_a")       # display label only; no measurement
+        self.assertIn("catalog binding (display only): CAT-1#R3", r3["notes"])
+        self.assertNotIn(f"{NS}:R3", [x["source_occurrence_id"] for x in p.measurements])
+        # Without the binding the record is source-local.
+        m2 = copy.deepcopy(m)
+        del m2["occurrence_bindings"]["R3"]
+        self.assertIsNone(next(x for x in build_plan(e, EXPORT_SHA, m2, snap()).positions
+                               if x["source_occurrence_id"].endswith(":R3"))["substance_key"])
+        # 12.5(c): a display_only binding naming a key absent from the catalog refuses the whole operation.
+        m3 = copy.deepcopy(m)
+        m3["occurrence_bindings"]["R3"]["route_to_key"] = "synthetic_missing"
+        m3["substance_map"].pop("AN-A")
+        with self.assertRaisesRegex(PlanError, "absent from the"):
+            build_plan(e, EXPORT_SHA, m3, snap())
+        # 12.5(b): display_only on a MEASURED record (POINT, or a BOUND that becomes a measurement) is refused.
+        m4 = manifest()
+        m4["occurrence_bindings"]["R2"]["display_only"] = True
+        with self.assertRaisesRegex(PlanError, "display_only binding on a MEASURED"):
+            build_plan(export(), EXPORT_SHA, m4, snap())
+        m5 = manifest(bounds=True)
+        m5["occurrence_bindings"]["R1"]["display_only"] = True
+        with self.assertRaisesRegex(PlanError, "display_only binding on a MEASURED"):
+            build_plan(export(), EXPORT_SHA, m5, snap())
+        # 9.6: a measurement-style binding on a NOT_ANALYZED or PRINTED_LESS_THAN record is refused.
+        m6 = copy.deepcopy(m)
+        m6["occurrence_bindings"]["R3"].pop("display_only")
+        with self.assertRaisesRegex(PlanError, "only a display_only binding"):
+            build_plan(e, EXPORT_SHA, m6, snap())
+        m7 = copy.deepcopy(m)   # R1 is PRINTED_LESS_THAN here; give it a measurement-style binding
+        m7["occurrence_bindings"]["R1"] = _bind("R1", "synthetic_a")
+        m7["occurrence_bindings"].pop("R3")
+        with self.assertRaisesRegex(PlanError, "only a display_only binding"):
+            build_plan(e, EXPORT_SHA, m7, snap())
+        m7["occurrence_bindings"]["R1"]["display_only"] = True
+        self.assertEqual(kinds_of(build_plan(e, EXPORT_SHA, m7, snap()))["R1"], "PRINTED_LESS_THAN")
+        bad = copy.deepcopy(m7)
+        bad["occurrence_bindings"]["R1"]["display_only"] = "yes"
+        with self.assertRaisesRegex(PlanError, "display_only must be true or false"):
+            build_plan(e, EXPORT_SHA, bad, snap())
+
+    def test_binding_requirements_follow_kind_of(self):
+        from s8_load_plan import unbound_mapped_occurrences, unused_bindings
+        # DEFERRED (undated / located / BOUND without B4 or threshold ref): optional, unused, reported.
+        m = manifest(bounds=False)
+        m["occurrence_bindings"].update(R4=_bind("R4", "synthetic_a"), R5=_bind("R5", "synthetic_a"))
+        p = build_plan(export(), EXPORT_SHA, m, snap())
+        self.assertEqual([o.split(":")[1] for o in p.unused_bindings], ["R1", "R4", "R5"])
+        self.assertEqual(unused_bindings(export(), m), ["R1", "R4", "R5"])
+        self.assertEqual(p.counts()["unused_bindings"], 3)
+        # 11.2 (codex luna N1 impl P2): ANY binding on a DEFERRED record is accepted and reported unused, never refused --
+        # a measurement-style binding on an NA record without NA permission, a display_only binding on a deferred POINT,
+        # and a route that does not match the substance_map on a deferred BOUND.
+        md = manifest(bounds=False)
+        md["occurrence_bindings"].update(R3=_bind("R3", "synthetic_a"),
+                                         R4=dict(_bind("R4", "synthetic_a"), display_only=True))
+        md["occurrence_bindings"]["R1"] = dict(md["occurrence_bindings"]["R1"], route_to_key="synthetic_b")
+        pd = build_plan(export(), EXPORT_SHA, md, snap())
+        self.assertEqual({d["occurrence"].split(":")[1] for d in pd.deferred} & {"R1", "R3", "R4"}, {"R1", "R3", "R4"})
+        self.assertTrue({"R1", "R3", "R4"} <= {o.split(":")[1] for o in pd.unused_bindings})
+        self.assertNotIn(f"{NS}:R3", [x["source_occurrence_id"] for x in pd.measurements])
+        # NOT_ANALYZED / PRINTED_LESS_THAN: optional (display only).
+        e, m2 = with_refs(export(), manifest(bounds=False), na=True, pt=True)
+        self.assertNotIn("R1", m2["occurrence_bindings"])
+        self.assertEqual(unbound_mapped_occurrences(e, m2), [])
+        # MEASURED: required (missing -> listed, and the whole operation is refused; codex sol N1 P2).
+        m3 = manifest()
+        m3["occurrence_bindings"].pop("R1")
+        self.assertEqual(unbound_mapped_occurrences(export(), m3), ["R1"])
+        with self.assertRaisesRegex(PlanError, "without a per-occurrence binding"):
+            build_plan(export(), EXPORT_SHA, m3, snap())
+
+    def test_deferred_display_only_binding_is_unused_in_positions_only_packet(self):
+        # codex sol N1 r2 P2: a display_only binding on a DEFERRED record is unused (11.2): it neither requires a catalog
+        # mapping ref in a source-local positions-only packet nor names a catalog row that must exist.
+        e, m = na_only_packet()
+        ev4 = next(r for r in export()["records"] if r["occurrence_id"] == "R4")["event_key"]   # undated -> deferred
+        e["records"].append(_rec("N9", ev4, "AN-A", "POINT", "0.2", line=40))
+        m["occurrence_bindings"]["N9"] = dict(_bind("N9", "synthetic_missing"), display_only=True)
+        p = build_plan(e, EXPORT_SHA, m, snap())
+        self.assertIn(f"{NS}:N9", {d["occurrence"] for d in p.deferred})
+        self.assertIn(f"{NS}:N9", p.unused_bindings)
+        self.assertTrue(p.positions)
+        self.assertFalse(p.measurements)
+        self.assertNotIn("synthetic_missing", p.substances)
+        # Two-sided: the same display_only binding on a record that IS planned still needs a catalog ref and row.
+        e2, m2 = na_only_packet()
+        m2["occurrence_bindings"]["N0"] = dict(_bind("N0", "synthetic_missing"), display_only=True)
+        with self.assertRaises(PlanError):
+            build_plan(e2, EXPORT_SHA, m2, snap())
+
+    # --- 14.1 positions-only packets -------------------------------------------------------------------
+    def test_positions_only_packets_accept_empty_catalog_inputs(self):
+        for name, (e, m) in (("na", na_only_packet()), ("plt", plt_only_packet())):
+            for cmr in (None, "NO_CATALOG_MAPPING"):
+                m2 = dict(m, catalog_mapping_ref=cmr)
+                with self.subTest(packet=name, catalog_mapping_ref=cmr):
+                    p = build_plan(e, EXPORT_SHA, m2, snap())
+                    self.assertTrue(p.positions)
+                    self.assertFalse(p.measurements)
+                    self.assertTrue(all(x["substance_key"] is None for x in p.positions))
+                    self.assertEqual(p.substances, {})
+
+    def test_positions_only_packets_refuse_any_measured_record(self):
+        for name, (e, m) in (("na", na_only_packet()), ("plt", plt_only_packet())):
+            # + one MEASURED record without a binding, empty substance_map: refused (14.1).
+            e2 = copy.deepcopy(e)
+            e2["records"].append(_rec("M1", "EV-1", "AN-B", "POINT", "0.9", line=50))
+            with self.subTest(packet=name, case="empty map"), self.assertRaisesRegex(PlanError, "substance_map"):
+                build_plan(e2, EXPORT_SHA, m, snap())
+            # A non-empty map and a catalog ref, but no binding at all: refused.
+            m3 = dict(m, substance_map={"AN-B": "synthetic_b"}, catalog_mapping_ref="CAT-1")
+            with self.subTest(packet=name, case="no binding"), \
+                    self.assertRaisesRegex(PlanError, "occurrence_bindings must be non-empty"):
+                build_plan(e2, EXPORT_SHA, m3, snap())
+            # A null catalog ref with a MEASURED record: refused.
+            m4 = dict(m3, occurrence_bindings={"M1": _bind("M1", "synthetic_b")}, catalog_mapping_ref=None)
+            with self.subTest(packet=name, case="null catalog ref"), \
+                    self.assertRaisesRegex(PlanError, "catalog_mapping_ref is required"):
+                build_plan(e2, EXPORT_SHA, m4, snap())
+            # Complete catalog inputs: the measurement plans as today.
+            m5 = dict(m4, catalog_mapping_ref="CAT-1")
+            self.assertEqual([x["source_occurrence_id"].split(":")[1]
+                              for x in build_plan(e2, EXPORT_SHA, m5, snap()).measurements], ["M1"])
+        # A display_only binding needs a real catalog ref even in a positions-only packet.
+        e, m = na_only_packet()
+        m = dict(m, occurrence_bindings={"N0": dict(_bind("N0", "synthetic_a"), display_only=True)})
+        with self.assertRaisesRegex(PlanError, "display_only binding exists"):
+            build_plan(e, EXPORT_SHA, m, snap())
+        self.assertEqual(build_plan(e, EXPORT_SHA, dict(m, catalog_mapping_ref="CAT-1"), snap())
+                         .positions[0]["substance_key"], "synthetic_a")
+        # Pre-N1 manifests keep their full checks (empty map still refused when measurements exist).
+        m = manifest()
+        m["substance_map"] = {}
+        with self.assertRaisesRegex(PlanError, "substance_map"):
+            build_plan(export(), EXPORT_SHA, m, snap())
+
+    def test_validate_mode_reports_kinds(self):
+        import contextlib
+        import hashlib
+        import io
+        import json as _json
+        import tempfile
+        import s8_aquatic_load
+        e, m = with_refs(export(), manifest(bounds=False), na=True, pt=True)
+        raw = _json.dumps(e).encode("utf-8")
+        m["export_sha256"] = hashlib.sha256(raw).hexdigest()
+        with tempfile.TemporaryDirectory() as td:
+            ep, mp = pathlib.Path(td) / "e.json", pathlib.Path(td) / "m.json"
+            ep.write_bytes(raw)
+            mp.write_text(_json.dumps(m), encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = s8_aquatic_load.main(["--export", str(ep), "--manifest", str(mp), "--mode", "validate"])
+        self.assertEqual(rc, 0)
+        report = _json.loads(out.getvalue())
+        self.assertEqual(report["kinds"], {"DEFERRED": 2, "MEASURED": 2, "NOT_ANALYZED": 1, "PRINTED_LESS_THAN": 1})
+        self.assertEqual(report["unused_bindings"], 0)
+
+
 def recheck_file(query: str = "SELECT synthetic_overlap", params: dict | None = None) -> tuple[bytes, str]:
     import hashlib
     import json as _json
@@ -671,6 +1253,10 @@ def substantive(result: dict) -> str:
     import hashlib
     import json as _json
     return hashlib.sha256(_json.dumps(result, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+PREFLIGHT = {"server_version": "17.4", "server_version_num": 170004, "n1_pin_check": "MATCH",
+             "n1_functions_pinned": 9, "n1_triggers_pinned": 10}
 
 
 class FakeCursor:
@@ -686,6 +1272,9 @@ class FakeCursor:
 
     def fetchall(self):
         return self.result
+
+    def fetchone(self):
+        return (True,)  # N1 presence check: matrix_map.source_positions exists
 
     def __enter__(self):
         return self
@@ -765,8 +1354,8 @@ class OverlapRecheckTests(unittest.TestCase):
         with self.assertRaises(PlanError):
             lo.load_overlap_recheck(dup, dict(m, overlap_recheck_sha256=__import__("hashlib").sha256(dup).hexdigest()))
 
-    def _run_stubbed(self, live, apply=True, raw=None, m=None):
-        """run() with identity, snapshot, planner and writer stubbed; returns (sql log, calls, error)."""
+    def _run_stubbed(self, live, apply=True, raw=None, m=None, pin_mismatch=False):
+        """run() with identity, pins, snapshot, planner and writer stubbed; returns (sql log, calls, error)."""
         lo, raw0, m0 = self.pinned()
         raw, m = raw if raw is not None else raw0, m if m is not None else m0
         log, calls = [], []
@@ -790,6 +1379,12 @@ class OverlapRecheckTests(unittest.TestCase):
             def sha256(self):
                 return "a" * 64
 
+            def counts(self):
+                return {}
+
+            def to_json(self):
+                return {}
+
         def fake_snapshot(cur, manifest, ns, lock=False):
             log.append("READ_SNAPSHOT")
 
@@ -797,17 +1392,26 @@ class OverlapRecheckTests(unittest.TestCase):
             log.append("APPLY_PLAN")
             calls.append(("apply_plan", kw))
             raise RuntimeError("stop after apply_plan")
-        saved = (lo.verify_code_identity, lo.read_snapshot, lo.build_plan, lo.apply_plan)
+
+        def fake_verify(cur):
+            log.append("VERIFY_N1")
+            if pin_mismatch:
+                raise PlanError("N1 pin mismatch: synthetic")
+            return dict(PREFLIGHT)
+        saved = (lo.verify_code_identity, lo.read_snapshot, lo.build_plan, lo.apply_plan, lo.verify_n1_objects)
         lo.verify_code_identity = lambda _sha: None
         lo.read_snapshot, lo.build_plan, lo.apply_plan = fake_snapshot, (lambda *a, **k: StubPlan()), fake_apply
+        lo.verify_n1_objects = fake_verify
         err = None
         try:
-            lo.run(Conn(), export(), EXPORT_SHA, m, apply=apply, approved_plan_sha256="a" * 64,
-                   overlap_recheck_raw=raw)
+            out = lo.run(Conn(), export(), EXPORT_SHA, m, apply=apply, approved_plan_sha256="a" * 64,
+                         overlap_recheck_raw=raw)
+            calls.append(("out", out))
         except Exception as exc:  # noqa: BLE001 - the test inspects which refusal happened
             err = exc
         finally:
-            lo.verify_code_identity, lo.read_snapshot, lo.build_plan, lo.apply_plan = saved
+            (lo.verify_code_identity, lo.read_snapshot, lo.build_plan, lo.apply_plan,
+             lo.verify_n1_objects) = saved
         return log, calls, err
 
     def test_apply_rechecks_under_lock_before_any_write(self):
@@ -821,6 +1425,7 @@ class OverlapRecheckTests(unittest.TestCase):
         self.assertLess(query, log.index("APPLY_PLAN"))
         self.assertEqual(calls[-1], "rollback")
         self.assertTrue(calls[0][1]["overlap_substantive_sha256"])
+        self.assertEqual(calls[0][1]["preflight"], PREFLIGHT)   # P3-5: recorded in the audit summary
 
     def test_apply_drift_never_reaches_insert(self):
         log, calls, err = self._run_stubbed({**self.LIVE, "counts": {"n": 4}})
@@ -829,6 +1434,127 @@ class OverlapRecheckTests(unittest.TestCase):
         self.assertNotIn("READ_SNAPSHOT", log)
         self.assertNotIn("commit", calls)
         self.assertEqual(calls[-1], "rollback")
+
+    def test_apply_lock_order_n1(self):
+        """N1 10.4: advisory lock -> dras, samples, sample_events, substances, measurements, source_positions IN
+        SHARE ROW EXCLUSIVE MODE (this order) -> DRA row FOR UPDATE -> overlap re-check -> snapshot."""
+        log, calls, err = self._run_stubbed(self.LIVE)
+        self.assertEqual(str(err), "stop after apply_plan")
+        steps = [q for q in log if q.startswith(("SELECT pg_advisory_xact_lock", "LOCK TABLE", "SELECT 1 FROM matrix_map.dras"))
+                 or "SELECT synthetic_overlap" in q or q in ("READ_SNAPSHOT", "VERIFY_N1")]
+        self.assertEqual(steps, [
+            "VERIFY_N1",   # P3-3: the pins are verified before any lock
+            "SELECT pg_advisory_xact_lock(hashtextextended('matrix_map.release_control:' || %s::text, 0))",
+            "LOCK TABLE matrix_map.dras IN SHARE ROW EXCLUSIVE MODE",
+            "LOCK TABLE matrix_map.samples IN SHARE ROW EXCLUSIVE MODE",
+            "LOCK TABLE matrix_map.sample_events IN SHARE ROW EXCLUSIVE MODE",
+            "LOCK TABLE matrix_map.substances IN SHARE ROW EXCLUSIVE MODE",
+            "LOCK TABLE matrix_map.measurements IN SHARE ROW EXCLUSIVE MODE",
+            "LOCK TABLE matrix_map.source_positions IN SHARE ROW EXCLUSIVE MODE",
+            "SELECT 1 FROM matrix_map.dras WHERE id = %s FOR UPDATE",
+            "SELECT q.r FROM (SELECT synthetic_overlap\n) AS q(r)",
+            "READ_SNAPSHOT"])
+
+    def test_absent_source_positions_refuses_before_any_lock_or_read(self):
+        """Fail closed (documented choice): without the N1 table the loader neither plans nor writes."""
+        lo, raw, m = self.pinned()
+
+        class NoTableCursor(FakeCursor):
+            def fetchone(self):
+                return (False,)
+        for apply in (False, True):
+            log = []
+
+            class Conn:
+                autocommit = False
+
+                def cursor(self):
+                    return NoTableCursor([(self_live,)], log)
+
+                def set_session(self, **kw):
+                    pass
+
+                def commit(self):
+                    raise AssertionError("nothing may commit")
+
+                def rollback(self):
+                    pass
+            self_live = self.LIVE
+            saved = lo.verify_code_identity
+            lo.verify_code_identity = lambda _sha: None
+            try:
+                with self.subTest(apply=apply), self.assertRaisesRegex(PlanError, "source_positions does not exist"):
+                    lo.run(Conn(), export(), EXPORT_SHA, m, apply=apply, approved_plan_sha256="a" * 64,
+                           overlap_recheck_raw=raw)
+            finally:
+                lo.verify_code_identity = saved
+            self.assertFalse([q for q in log if q.startswith("LOCK") or "synthetic_overlap" in q
+                              or "advisory" in q], log)
+
+    def test_pin_mismatch_refuses_before_any_lock_or_overlap_recheck(self):
+        """P3-3: a pin mismatch refuses in dry-run and apply before the advisory lock, the six table locks, the DRA
+        row lock and the overlap re-check (so it never blocks another matrix_map writer); nothing commits."""
+        for apply in (False, True):
+            log, calls, err = self._run_stubbed(self.LIVE, apply=apply, pin_mismatch=True)
+            with self.subTest(apply=apply):
+                self.assertIsInstance(err, PlanError)
+                self.assertIn("N1 pin mismatch", str(err))
+                self.assertIn("VERIFY_N1", log)
+                self.assertFalse([q for q in log if "advisory" in q or q.startswith("LOCK") or "FOR UPDATE" in q
+                                  or "synthetic_overlap" in q or q in ("READ_SNAPSHOT", "APPLY_PLAN")], log)
+                self.assertNotIn("commit", calls)
+                self.assertIn("rollback", calls)
+        # Two-sided: with matching pins the same run reaches the overlap re-check (dry-run) / the locks (apply).
+        log, _, _ = self._run_stubbed(self.LIVE, apply=False)
+        self.assertLess(log.index("VERIFY_N1"), next(i for i, q in enumerate(log) if "synthetic_overlap" in q))
+
+    def test_dry_run_reports_preflight(self):
+        """P3-5: dry-run prints the preflight record (server version + pin result): the recorded live pin check."""
+        log, calls, err = self._run_stubbed(self.LIVE, apply=False)
+        self.assertIsNone(err)
+        out = next(c[1] for c in calls if isinstance(c, tuple) and c[0] == "out")
+        self.assertEqual(out["preflight"], PREFLIGHT)
+        self.assertEqual(out["mode"], "dry-run")
+
+    def test_verify_n1_objects_returns_preflight_and_names_server_version_on_mismatch(self):
+        """P3-5: the real verify_n1_objects against a scripted catalog: MATCH record on the reviewed pins; a
+        mismatch names the server version (a live re-pin decision needs it)."""
+        import s8_aquatic_load as lo
+
+        class Catalog:
+            def __init__(self, fn_md5, rpc_priv=(True, False, False), replaced_priv=(False, False, False)):
+                self.fn_md5, self.rpc_priv, self.replaced_priv, self.q = fn_md5, rpc_priv, replaced_priv, ""
+
+            def execute(self, sql, params=None):
+                self.q, self.params = sql, params
+
+            def fetchone(self):
+                if "to_regclass" in self.q:
+                    return (True,)
+                if "server_version" in self.q:
+                    return ("17.4", 170004)
+                if "relrowsecurity" in self.q:
+                    return (True, True, 0, ["matrix_map_owner:SELECT"])
+                if "has_function_privilege" in self.q:
+                    return self.rpc_priv if self.params["f"] == lo.COVERAGE_RPC else self.replaced_priv
+                raise AssertionError(self.q)
+
+            def fetchall(self):
+                if "pg_proc" in self.q:
+                    return [(sig, self.fn_md5.get(sig, lo.N1_FUNCTION_DEF_MD5[sig]), "matrix_map_owner")
+                            for sig in sorted(lo.N1_FUNCTION_DEF_MD5)]
+                if "pg_trigger" in self.q:
+                    return [(rel, name, md5_, "O") for (rel, name), md5_ in lo.N1_TRIGGER_DEF_MD5.items()]
+                raise AssertionError(self.q)
+        self.assertEqual(lo.verify_n1_objects(Catalog({})),
+                         {"server_version": "17.4", "server_version_num": 170004, "n1_pin_check": "MATCH",
+                          "n1_functions_pinned": 9, "n1_triggers_pinned": 10})
+        sig = "matrix_map.dra_release_content_sha256(uuid)"
+        with self.assertRaisesRegex(PlanError, r"N1 pin mismatch: .*\(server_version 17\.4\)"):
+            lo.verify_n1_objects(Catalog({sig: "0" * 32}))
+        # P3-2: the replaced functions must not be executable by an API role.
+        with self.assertRaisesRegex(PlanError, "must not be executable"):
+            lo.verify_n1_objects(Catalog({}, replaced_priv=(False, False, True)))
 
     def test_dry_run_also_rechecks(self):
         log, calls, err = self._run_stubbed({**self.LIVE, "counts": {"n": 4}}, apply=False)

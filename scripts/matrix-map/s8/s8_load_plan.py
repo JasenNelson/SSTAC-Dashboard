@@ -12,7 +12,12 @@ Policy (owner-approved S8 ADMIN-ONLY STAGING path + Aquatic response, 2026-12-08
   * dedicated private release-controlled DRA; never a shared/public DRA (6a.5, 6a.6);
   * members never see held S8 counts or ids: refused unless the live samples RPC suppression exists;
   * A3 only: every station 'unlocated'; located stations deferred (A2a/T4 out of scope);
-  * N1: NOT_ANALYZED never written, counted in coverage;
+  * N1 (coverage contract r14, 2026-12-13): every loaded position is one matrix_map.source_positions row.
+    kind_of() decides MEASURED / NOT_ANALYZED / PRINTED_LESS_THAN / DEFERRED (event/station deferral
+    first). NOT_ANALYZED is never a measurement: it is a position only with the interchange's
+    na_record_permission_ref; a BOUND without B4 becomes a PRINTED_LESS_THAN position (printed number,
+    detection-limit meaning NOT established) only with printed_threshold_representation_ref; both need
+    d1_destination_ref. Every planned or matched measurement has exactly one MEASURED position;
   * BOUND + LESS_THAN is never a detection-limit conclusion: bounds load only if the interchange
     records B4 ESTABLISHED and the manifest authorizes it (r29b section 6); otherwise none load;
   * statistics mode S3 on the DRA; exact source-backed day dates only, never undated or invented;
@@ -47,6 +52,20 @@ BASIS_NOTE = ("basis: not established in retained S8 evidence; method: not estab
               "retained S8 evidence; fraction: not established in retained S8 evidence")
 CLASSIFICATION = ("unknown", "data_unknown", "not established in S8 evidence", None)
 CAP = 5000
+# N1 position kinds (matrix_map.source_positions.position_kind) and the DEFERRED planner outcome.
+KINDS = ("MEASURED", "NOT_ANALYZED", "PRINTED_LESS_THAN")
+DEFERRED = "DEFERRED"
+# Aquatic refs carried in interchange approvals and mirrored (equal) in the manifest; null when absent.
+COVERAGE_REFS = ("d1_destination_ref", "na_record_permission_ref", "printed_threshold_representation_ref")
+NO_CATALOG_MAPPING = "NO_CATALOG_MAPPING"  # literal catalog_mapping_ref of a positions-only packet (14.1)
+POSITION_NOTE = {
+    "MEASURED": BASIS_NOTE,
+    "NOT_ANALYZED": "not analyzed as printed in the source; " + BASIS_NOTE,
+    "PRINTED_LESS_THAN": "printed less-than threshold: detection-limit meaning not established; " + BASIS_NOTE,
+}
+# Lineage of a position: never changes, also not in the PRINTED_LESS_THAN -> MEASURED correction.
+POSITION_LINEAGE = ("source_event_key", "source_table_id", "source_table_label", "source_analyte_id",
+                    "printed_analyte", "printed_text", "printed_unit", "source_position", "original_line_sha256")
 # Mass-fraction units normalized to mg/kg before any cross-source numeric comparison (owner rule:
 # always normalize units). Unknown unit strings are compared verbatim (never silently converted).
 UNIT_TO_MG_PER_KG = {"mg/kg": Decimal("1"), "ppm": Decimal("1"), "ug/g": Decimal("1"),
@@ -204,22 +223,36 @@ def validate_manifest(m: dict) -> None:
     if "not established in retained S8 evidence" not in str(dra["release_caveat"]) and not disp.get("basis_established_ref"):
         raise PlanError("manifest: dra.release_caveat must state that basis/method/fraction are not established "
                         "in retained S8 evidence (or cite staging_disposition.basis_established_ref)")
-    smap = _req(m, "substance_map", "manifest")
-    if not isinstance(smap, dict) or not smap:
-        raise PlanError("manifest: substance_map must be a non-empty object analyte_id -> substance key")
-    _req(m, "catalog_mapping_ref", "manifest")
+    # N1 14.1: substance_map = {}, occurrence_bindings = {} and catalog_mapping_ref = null (or the literal
+    # NO_CATALOG_MAPPING) are accepted here only as SHAPES; validate_bindings (cross-document, kind_of())
+    # refuses them unless the operation has no MEASURED record and no display_only binding.
+    smap = m.get("substance_map")
+    if not isinstance(smap, dict):
+        raise PlanError("manifest: substance_map must be an object analyte_id -> substance key")
+    for a, k in smap.items():
+        if not isinstance(k, str) or not k.strip():
+            raise PlanError(f"manifest: substance_map[{_short(str(a))}] must be a non-blank substance key")
+    if "catalog_mapping_ref" not in m:
+        raise PlanError("manifest: missing required field 'catalog_mapping_ref' (null only for a positions-only packet)")
+    cmr = m["catalog_mapping_ref"]
+    if cmr is not None and (not isinstance(cmr, str) or not cmr.strip()):
+        raise PlanError("manifest: catalog_mapping_ref must be a non-blank string or null")
     # Per-record catalog binding (Aquatic C1 routing decision: each occurrence needs its own exact binding;
     # a decision for one record is never extended silently to another). Every loaded or replayed row must
     # name its own mapping ref and qualification; the planner writes both into that row's notes.
-    binds = _req(m, "occurrence_bindings", "manifest")
-    if not isinstance(binds, dict) or not binds:
-        raise PlanError("manifest: occurrence_bindings must be a non-empty object occurrence_id -> binding")
+    binds = m.get("occurrence_bindings")
+    if not isinstance(binds, dict):
+        raise PlanError("manifest: occurrence_bindings must be an object occurrence_id -> binding")
     for occ_id, b in binds.items():
         for f in ("catalog_mapping_ref", "route_to_key", "qualification"):
             if not isinstance(b, dict) or not isinstance(b.get(f), str) or not b[f].strip():
                 raise PlanError(f"manifest: occurrence_bindings[{_short(str(occ_id))}].{f} must be a non-blank string")
         if not HEX64.match(str(b.get("decision_sha256"))):
             raise PlanError(f"manifest: occurrence_bindings[{_short(str(occ_id))}].decision_sha256 must be 64 lowercase hex")
+        # N1 9.6: a NOT_ANALYZED / PRINTED_LESS_THAN occurrence takes only display_only: true bindings.
+        if "display_only" in b and not isinstance(b["display_only"], bool):
+            raise PlanError(f"manifest: occurrence_bindings[{_short(str(occ_id))}].display_only must be true or false")
+    _validate_ref_shapes(m, "manifest")
     # A prior overlap screen is not evergreen (Aquatic C1 review PCB_R5): every manifest pins the fresh
     # read-only rerun it was built against, so the plan hash binds it.
     # overlap_recheck_sha256 pins the exact query file the loader re-runs inside the write transaction.
@@ -258,10 +291,15 @@ def validate_export(e: dict) -> None:
             raise PlanError("interchange: approvals.load_permission_ref is required when load_permission is true")
     if ap.get("b4") not in ("ESTABLISHED", "NOT_ESTABLISHED"):
         raise PlanError("interchange: approvals.b4 must be ESTABLISHED or NOT_ESTABLISHED")
+    _validate_ref_shapes(ap, "interchange.approvals")
     src = _req(e, "source_document", "interchange")
     if not HEX64.match(str(_req(src, "sha256", "interchange.source_document"))):
         raise PlanError("interchange: source_document.sha256 must be 64 lowercase hex")
     seen: dict[str, set] = {"station": set(), "event": set(), "occ": set(), "identity": set()}
+    cells: dict[tuple, str] = {}         # (page, table label, row_index, column) -> occurrence_id (13.1)
+    table_ids: dict[str, str] = {}       # source_table_id -> table label (12.1a)
+    page_labels: dict[tuple, str] = {}   # (page, label without case/whitespace) -> label (13.2)
+    column_labels: dict[tuple, str] = {}  # (source_table_id, source_analyte_id) -> printed label (contract 6)
     for st in _req(e, "stations", "interchange"):
         k = _req(st, "station_key", "interchange.station")
         if k in seen["station"]:
@@ -315,6 +353,15 @@ def validate_export(e: dict) -> None:
         for f in ("page", "table", "row_index", "physical_column_index"):
             if f not in pos or pos[f] is None:
                 raise PlanError(f"{ctx}: source_position.{f} is required")
+        # N1 13.2: typed source position (it becomes the stored lineage and the table/analyte ids).
+        if not isinstance(pos["table"], str) or not pos["table"].strip():
+            raise PlanError(f"{ctx}: source_position.table must be a non-blank string")
+        if not _is_int(pos["page"]) or pos["page"] < 1:
+            raise PlanError(f"{ctx}: source_position.page must be an integer >= 1")
+        for f in ("row_index", "physical_column_index"):
+            if not _is_int(pos[f]) or pos[f] < 0:
+                raise PlanError(f"{ctx}: source_position.{f} must be an integer >= 0")
+        _check_cell_and_labels(src["sha256"], r, cells, table_ids, page_labels, column_labels, ctx)
         if r["origin"] == "REUSED_S7":
             _req(r, "accepted_interpretation_input", ctx)
             if not HEX64.match(str(_req(r, "derivative_line_sha256", ctx))):
@@ -322,6 +369,9 @@ def validate_export(e: dict) -> None:
         if r["role"] == "NOT_ANALYZED":
             if r.get("number") not in (None, "") or r.get("bound_kind"):
                 raise PlanError(f"{ctx}: NOT_ANALYZED carries no number or bound")
+            # N1 9.5: the verbatim printed text (e.g. "NA") reaches the plan hash through the position row.
+            if not isinstance(r.get("printed_text"), str) or not r["printed_text"].strip():
+                raise PlanError(f"{ctx}: NOT_ANALYZED requires a non-blank printed_text (verbatim)")
             continue
         _req(r, "unit", ctx)
         _req(r, "printed_text", ctx)
@@ -332,33 +382,225 @@ def validate_export(e: dict) -> None:
             raise PlanError(f"{ctx}: POINT must not carry bound_kind")
 
 
+def _is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _validate_ref_shapes(obj: dict, ctx: str) -> None:
+    for k in COVERAGE_REFS:
+        v = obj.get(k)
+        if v is not None and (not isinstance(v, str) or not v.strip()):
+            raise PlanError(f"{ctx}: {k} must be a non-blank string or absent/null")
+
+
+def source_table_id(namespace: str, page: int, table_label: str) -> str:
+    """N1 12.1: '<source-document-sha256>:p<page>:t<first 16 hex of sha256(utf-8 label exactly as printed)>'.
+    Derived only from interchange fields, so the same table yields the same id across interchanges."""
+    return f"{namespace}:p{page}:t{sha256_bytes(table_label.encode('utf-8'))[:16]}"
+
+
+def source_analyte_id(physical_column_index: int) -> str:
+    return f"s8:col:{physical_column_index}"
+
+
+def _norm_label(label: str) -> str:
+    return re.sub(r"\s+", "", label).lower()
+
+
+def _check_cell_and_labels(ns: str, r: dict, cells: dict, table_ids: dict, page_labels: dict,
+                           column_labels: dict, ctx: str, loaded: bool = False) -> None:
+    """N1 12.1 / 13.1 / 13.2 / contract 6 label rule, for one record (or one loaded position, loaded=True).
+    Refuses: two different occurrences in one cell; two different labels with one table id; two labels on one
+    page differing only by case or whitespace; two printed analyte labels in one source analyte column."""
+    pos = r["source_position"]
+    page, label, row, col = pos["page"], pos["table"], pos["row_index"], pos["physical_column_index"]
+    occ = r["occurrence_id"]
+    where = "against already-loaded positions" if loaded else "within the operation"
+    cell = (page, label, row, col)
+    if cells.get(cell, occ) != occ:
+        raise PlanError(f"{ctx}: source cell page {page} row {row} column {col} already holds another "
+                        f"occurrence {where} (refused)")
+    cells[cell] = occ
+    tid = source_table_id(ns, page, label)
+    if table_ids.get(tid, label) != label:
+        raise PlanError(f"{ctx}: two different table labels map to source_table_id {tid} {where}")
+    table_ids[tid] = label
+    norm = (page, _norm_label(label))
+    if page_labels.get(norm, label) != label:
+        raise PlanError(f"{ctx}: table labels on page {page} differ only by case or whitespace {where}")
+    page_labels[norm] = label
+    column = (tid, source_analyte_id(col))
+    if column_labels.get(column, r["printed_analyte"]) != r["printed_analyte"]:
+        raise PlanError(f"{ctx}: source analyte column {column[1]} of table {tid} carries two printed labels "
+                        f"{where} (one printed label per column)")
+    column_labels[column] = r["printed_analyte"]
+
+
+def _event_deferrals(export: dict) -> dict[str, str]:
+    """Event/station deferral, decided FIRST for every kind (contract 6)."""
+    deferred_stations = {s["station_key"]: "LOCATION_NOT_AUTHENTICATED_A2A_OUT_OF_SCOPE"
+                         for s in export["stations"] if s["location"]["state"] != "unlocated"}
+    out: dict[str, str] = {}
+    for ev in export["events"]:
+        if ev["station_key"] in deferred_stations:
+            out[ev["event_key"]] = deferred_stations[ev["station_key"]]
+        elif (not _is_calendar_date(ev.get("iso_date")) or ev.get("date_basis") != "source"
+              or ev.get("precision") != "day"):
+            out[ev["event_key"]] = "NO_SOURCE_BACKED_EXACT_DATE"
+    return out
+
+
+def bounds_authorized(export: dict, manifest: dict) -> bool:
+    bs = manifest["bound_semantics"]
+    return bool(bs["detection_limit_established"] and bs["load_bounds_authorized"]
+                and export["approvals"]["b4"] == "ESTABLISHED")
+
+
+def kind_of(record: dict, interchange: dict, manifest: dict, *, _deferrals: dict | None = None,
+            _bounds_ok: bool | None = None) -> tuple[str, str | None]:
+    """N1 10.6 / 11.2 / 12.5: the ONE decision used by validate_bindings, unbound_mapped_occurrences and
+    build_plan. Returns (kind, deferral reason): MEASURED, NOT_ANALYZED, PRINTED_LESS_THAN or DEFERRED."""
+    deferrals = _event_deferrals(interchange) if _deferrals is None else _deferrals
+    if record["event_key"] in deferrals:
+        return DEFERRED, deferrals[record["event_key"]]
+    ap = interchange["approvals"]
+    role = record["role"]
+    if role == "NOT_ANALYZED":
+        if ap.get("na_record_permission_ref"):
+            return "NOT_ANALYZED", None
+        return DEFERRED, "NA_PERMISSION_ABSENT"
+    if role == "BOUND":
+        if bounds_authorized(interchange, manifest) if _bounds_ok is None else _bounds_ok:
+            return "MEASURED", None
+        if ap.get("printed_threshold_representation_ref"):
+            return "PRINTED_LESS_THAN", None
+        return DEFERRED, "BOUND_B4_OR_DISPOSITION_UNRESOLVED"
+    return "MEASURED", None
+
+
+def _kinds(export: dict, manifest: dict) -> dict[str, tuple[str, str | None]]:
+    deferrals = _event_deferrals(export)
+    bounds_ok = bounds_authorized(export, manifest)
+    return {r["occurrence_id"]: kind_of(r, export, manifest, _deferrals=deferrals, _bounds_ok=bounds_ok)
+            for r in export["records"]}
+
+
+def printed_threshold(record: dict, ctx: str) -> Decimal:
+    """N1 9.5: a PRINTED_LESS_THAN record's printed text starts with '<' and the number after it (surrounding
+    spaces ignored) equals the record's number, else the whole operation is refused. No DB parsing."""
+    text = record.get("printed_text")
+    if not isinstance(text, str) or not text.startswith("<"):
+        raise PlanError(f"{ctx}: a PRINTED_LESS_THAN record's printed_text must start with '<'")
+    try:
+        printed = Decimal(text[1:].strip())
+    except (InvalidOperation, ValueError) as exc:
+        raise PlanError(f"{ctx}: printed_text after '<' is not a number") from exc
+    number = _decimal(record.get("number"), ctx)
+    if not printed.is_finite() or printed != number:
+        raise PlanError(f"{ctx}: printed threshold {_short(text)} does not equal the record number {number}")
+    return number
+
+
+def validate_coverage_refs(export: dict, manifest: dict) -> None:
+    """Refs are carried in interchange approvals and mirrored, equal, in the manifest (contract 6); a
+    NOT_ANALYZED or PRINTED_LESS_THAN permission needs the N1 destination ref (d1, section 15.1)."""
+    ap = export["approvals"]
+    for k in COVERAGE_REFS:
+        if ap.get(k) != manifest.get(k):
+            raise PlanError(f"approvals.{k} does not match the manifest (refs are carried in the interchange and "
+                            "mirrored in the manifest)")
+    if (ap.get("na_record_permission_ref") or ap.get("printed_threshold_representation_ref")) \
+            and not ap.get("d1_destination_ref"):
+        raise PlanError("a NOT_ANALYZED or PRINTED_LESS_THAN permission requires approvals.d1_destination_ref "
+                        "(source_positions accepted as the N1 destination)")
+
+
 def validate_bindings(export: dict, manifest: dict) -> None:
     """Cross-document check of the manifest's per-occurrence catalog bindings against the interchange. It
     plans no rows; build_plan runs it before the load-permission refusal, and the validate mode and the C1
-    builder run it too, so a candidate pinned for adjudication is already internally consistent."""
+    builder run it too, so a candidate pinned for adjudication is already internally consistent.
+    N1: also the mirrored coverage refs, the 14.1 catalog requirements and the 9.5 threshold equality."""
+    validate_coverage_refs(export, manifest)
     binds = manifest["occurrence_bindings"]
+    smap = manifest["substance_map"]
     records = {r["occurrence_id"]: r for r in export["records"]}
+    kinds = _kinds(export, manifest)
     unknown = sorted(set(binds) - set(records))
     if unknown:
         raise PlanError(f"manifest: occurrence_bindings name occurrence(s) not in the interchange: "
                         f"{[_short(str(u)) for u in unknown[:5]]}")
     for occ_id, b in binds.items():  # every binding, whether or not its row loads this time
         r = records[occ_id]
-        if r["role"] == "NOT_ANALYZED":
-            raise PlanError(f"occurrence_bindings[{_short(occ_id)}]: NOT_ANALYZED is never loaded or bound")
-        if b["route_to_key"] != manifest["substance_map"].get(r["analyte_id"]):
+        kind = kinds[occ_id][0]
+        if kind == "DEFERRED":
+            # 11.2: a binding on a record that writes nothing this time (event/station-deferred, or a BOUND without
+            # B4 or threshold permission) is optional and unused; unused_bindings() reports it. Never refused here.
+            continue
+        if b.get("display_only") is True:
+            # 9.6 / 12.5(b): display-only bindings label a coverage record; never a measurement's binding.
+            if r["role"] == "POINT" or kind == "MEASURED":
+                raise PlanError(f"occurrence_bindings[{_short(occ_id)}]: a display_only binding on a MEASURED "
+                                "record is refused (a measurement needs its catalog binding)")
+            mapped = smap.get(r["analyte_id"])
+            if mapped is not None and b["route_to_key"] != mapped:
+                raise PlanError(f"occurrence_bindings[{_short(occ_id)}].route_to_key does not match the "
+                                "substance_map key for its analyte")
+            continue
+        if r["role"] == "NOT_ANALYZED" or kind == "PRINTED_LESS_THAN":
+            raise PlanError(f"occurrence_bindings[{_short(occ_id)}]: a NOT_ANALYZED or PRINTED_LESS_THAN record "
+                            "is never loaded as a measurement; only a display_only binding is accepted")
+        if b["route_to_key"] != smap.get(r["analyte_id"]):
             raise PlanError(f"occurrence_bindings[{_short(occ_id)}].route_to_key does not match the "
                             "substance_map key for its analyte")
+    # 14.1: empty catalog inputs only for a positions-only packet.
+    has_measured = any(k == "MEASURED" for k, _ in kinds.values())
+    # A display_only binding on a DEFERRED record is unused (11.2): it never sets the display requirement.
+    has_display = any(b.get("display_only") is True and kinds[o][0] != "DEFERRED" for o, b in binds.items())
+    cmr = manifest["catalog_mapping_ref"]
+    no_catalog = cmr is None or cmr == NO_CATALOG_MAPPING
+    if has_measured:
+        if not smap:
+            raise PlanError("manifest: substance_map must be non-empty when the operation has a MEASURED record")
+        if no_catalog:
+            raise PlanError("manifest: catalog_mapping_ref is required when the operation has a MEASURED record")
+        if not binds:
+            raise PlanError("manifest: occurrence_bindings must be non-empty when the operation has a MEASURED record")
+        # Every MEASURED occurrence needs its own binding: a packet missing one is refused whole, never partially loaded
+        # (contract 11.2 / 14.1; Aquatic: each occurrence needs its own exact binding).
+        missing = unbound_mapped_occurrences(export, manifest)  # mapped MEASURED records without their binding
+        if missing:
+            raise PlanError(f"manifest: MEASURED occurrence(s) without a per-occurrence binding: "
+                            f"{[_short(str(x)) for x in missing[:5]]} (the whole operation is refused)")
+    if has_display and no_catalog:
+        raise PlanError("manifest: catalog_mapping_ref is required when a display_only binding exists")
+    for occ_id, (kind, _) in kinds.items():
+        if kind == "PRINTED_LESS_THAN":
+            printed_threshold(records[occ_id], f"interchange.record {occ_id}")
 
 
 def unbound_mapped_occurrences(export: dict, manifest: dict) -> list[str]:
-    """Records whose analyte IS mapped in substance_map (so they could load) but which carry no per-occurrence
-    binding. build_plan rejects each such row (MAPPING_REF_MISSING); the offline validate mode and the C1
-    builder treat any of them as an incomplete manifest."""
+    """N1 11.2: records whose kind is MEASURED and whose analyte IS mapped in substance_map (so they would load)
+    but which carry no per-occurrence binding. build_plan rejects each such row (MAPPING_REF_MISSING); the
+    offline validate mode and the C1 builder treat any of them as an incomplete manifest. A binding is optional
+    (display_only) for NOT_ANALYZED / PRINTED_LESS_THAN and optional and unused for every DEFERRED record."""
     binds = manifest["occurrence_bindings"]
+    kinds = _kinds(export, manifest)
     return sorted(r["occurrence_id"] for r in export["records"]
-                  if r["role"] != "NOT_ANALYZED" and r["analyte_id"] in manifest["substance_map"]
+                  if kinds[r["occurrence_id"]][0] == "MEASURED" and r["analyte_id"] in manifest["substance_map"]
                   and r["occurrence_id"] not in binds)
+
+
+def unused_bindings(export: dict, manifest: dict) -> list[str]:
+    """Bindings on DEFERRED records: accepted, unused this time, reported (10.6 / 11.2)."""
+    kinds = _kinds(export, manifest)
+    return sorted(o for o in manifest["occurrence_bindings"] if kinds.get(o, (None,))[0] == DEFERRED)
+
+
+def display_binding_keys(export: dict, manifest: dict) -> list[str]:
+    """Catalog keys named by display_only bindings that are USED this time (never a DEFERRED record's, 11.2)."""
+    kinds = _kinds(export, manifest)
+    return sorted({b["route_to_key"] for o, b in manifest["occurrence_bindings"].items()
+                   if b.get("display_only") is True and kinds.get(o, ("DEFERRED",))[0] != "DEFERRED"})
 
 
 def event_identity(namespace: str, ev: dict) -> str:
@@ -385,6 +627,8 @@ class Snapshot:
     unlocated_total: int
     substance_rows: dict[str, dict] = field(default_factory=dict)  # key -> canonical catalog row
     member_hidden_suppressed: bool = False  # live samples RPC excludes release-controlled DRAs
+    # N1: source_occurrence_id -> projected loaded position (plan-row fields + measurement_occurrence)
+    existing_positions: dict[str, dict] = field(default_factory=dict)
 
 
 @dataclass
@@ -403,14 +647,28 @@ class Plan:
     review_candidates: list[dict] = field(default_factory=list)
     na_coverage: list[str] = field(default_factory=list)
     create_dra: bool = False
+    # N1 source positions: rows to INSERT (new, or the MEASURED backfill of a loaded measurement), loaded
+    # positions replay-matched in full, PRINTED_LESS_THAN -> MEASURED lifecycle corrections (UPDATE), and
+    # bindings on DEFERRED records (accepted, unused, reported).
+    positions: list[dict] = field(default_factory=list)
+    positions_matched: list[dict] = field(default_factory=list)
+    positions_update: list[dict] = field(default_factory=list)
+    unused_bindings: list[str] = field(default_factory=list)
 
     def counts(self) -> dict:
+        by_kind = {k: sum(1 for p in self.positions if p["position_kind"] == k) for k in KINDS}
         return {
             "samples_insert": len(self.samples), "events_insert": len(self.events),
             "measurements_insert": len(self.measurements), "pre_existing_matched": len(self.matched),
             "rejected": len(self.rejected), "deferred": len(self.deferred),
             "review_candidates": len(self.review_candidates), "na_coverage": len(self.na_coverage),
             "create_dra": self.create_dra,
+            "positions_insert": len(self.positions),
+            "positions_insert_measured": by_kind["MEASURED"],
+            "positions_insert_not_analyzed": by_kind["NOT_ANALYZED"],
+            "positions_insert_printed_less_than": by_kind["PRINTED_LESS_THAN"],
+            "positions_matched": len(self.positions_matched), "positions_update": len(self.positions_update),
+            "unused_bindings": len(self.unused_bindings),
         }
 
     def to_json(self) -> dict:
@@ -422,6 +680,8 @@ class Plan:
                 "measurements": self.measurements, "matched": sorted(self.matched),
                 "rejected": self.rejected, "deferred": self.deferred,
                 "review_candidates": self.review_candidates, "na_coverage": sorted(self.na_coverage),
+                "positions": self.positions, "positions_matched": self.positions_matched,
+                "positions_update": self.positions_update, "unused_bindings": sorted(self.unused_bindings),
                 "counts": self.counts()}
 
     def sha256(self) -> str:
@@ -464,6 +724,76 @@ def _check_dra(m: dict, snap: Snapshot) -> bool:
     return False
 
 
+def _position_row(ns: str, r: dict, kind: str, event_key: str, substance_key: str | None, disp_ref: str,
+                  bind: dict | None) -> dict:
+    """One planned matrix_map.source_positions row (N1 contract 2). MEASURED: substance and provenance equal to
+    the measurement's. NOT_ANALYZED / PRINTED_LESS_THAN: source-local (substance NULL) unless an explicit
+    display_only per-occurrence binding exists."""
+    pos = r["source_position"]
+    occ = f"{ns}:{r['occurrence_id']}"
+    notes = POSITION_NOTE[kind]
+    if bind is not None and bind.get("display_only") is True:
+        notes += (f"; catalog binding (display only): {bind['catalog_mapping_ref']} "
+                  f"(decision sha256 {bind['decision_sha256']}); {bind['qualification']}")
+    interpretation = None
+    if r["origin"] == "REUSED_S7":
+        interpretation = (f"{r['accepted_interpretation_input']} "
+                          f"(derivative line sha256 {r['derivative_line_sha256']})")
+    return {
+        "source_occurrence_id": occ, "source_event_key": event_key, "position_kind": kind,
+        "source_table_id": source_table_id(ns, pos["page"], pos["table"]), "source_table_label": pos["table"],
+        "source_analyte_id": source_analyte_id(pos["physical_column_index"]),
+        "printed_analyte": r["printed_analyte"], "substance_key": substance_key,
+        "printed_text": r["printed_text"],
+        "printed_threshold": _num_text(printed_threshold(r, occ)) if kind == "PRINTED_LESS_THAN" else None,
+        "printed_unit": None if kind == "NOT_ANALYZED" else r["unit"],
+        "source_origin": r["origin"], "source_adjudication_ref": r["adjudication_ref"],
+        "release_disposition_ref": disp_ref, "interpretation_ref": interpretation,
+        "source_position": {"page": pos["page"], "table": pos["table"], "row_index": pos["row_index"],
+                            "physical_column_index": pos["physical_column_index"]},
+        "original_line_sha256": r["original_line_sha256"], "notes": notes,
+    }
+
+
+def _position_same(existing: dict, row: dict) -> bool:
+    """Full-field equality of a loaded position with the planned row (numbers compared as numbers)."""
+    for k, v in row.items():
+        if k == "printed_threshold":
+            if not _same(existing.get(k), v):
+                return False
+        elif existing.get(k) != v:
+            return False
+    if row["position_kind"] == "MEASURED" and existing.get("measurement_occurrence") != row["source_occurrence_id"]:
+        return False
+    return True
+
+
+def _place_position(plan: Plan, snap: Snapshot, row: dict, ev_key: str, used_events: set, matched_events: set,
+                    *, new_measurement: bool = False) -> None:
+    """Insert, replay-match, or (only for a newly planned measurement) apply the reviewed PRINTED_LESS_THAN ->
+    MEASURED lifecycle correction. Any other difference from a loaded position refuses the whole operation."""
+    occ = row["source_occurrence_id"]
+    existing = snap.existing_positions.get(occ)
+    if existing is None:
+        plan.positions.append(row)
+        used_events.add(ev_key)
+        return
+    if new_measurement:
+        if (existing.get("position_kind") == "PRINTED_LESS_THAN" and row["position_kind"] == "MEASURED"
+                and all(existing.get(k) == row[k] for k in POSITION_LINEAGE)):
+            plan.positions_update.append(row)
+            matched_events.add(ev_key)
+            return
+        raise PlanError(f"loaded source position {occ} cannot take a new measurement (only a PRINTED_LESS_THAN "
+                        "position with unchanged lineage may become MEASURED); reviewed correction required")
+    if _position_same(existing, row):
+        plan.positions_matched.append({"occurrence": occ, "position_kind": row["position_kind"]})
+        matched_events.add(ev_key)
+        return
+    raise PlanError(f"loaded source position {occ} differs from the current interchange "
+                    "(stale coverage; reviewed correction required)")
+
+
 def build_plan(export: dict, export_sha256: str, manifest: dict, snap: Snapshot) -> Plan:
     validate_manifest(manifest)
     validate_export(export)
@@ -488,33 +818,41 @@ def build_plan(export: dict, export_sha256: str, manifest: dict, snap: Snapshot)
 
     ns = export["source_document"]["sha256"]
     disp_ref = manifest["staging_disposition"]["ref"]
-    bs = manifest["bound_semantics"]
-    bounds_ok = bool(bs["detection_limit_established"] and bs["load_bounds_authorized"]
-                     and ap["b4"] == "ESTABLISHED")
     smap = manifest["substance_map"]
-    mapped_keys = sorted(set(smap.values()))
+    display_keys = display_binding_keys(export, manifest)
+    for k in display_keys:  # N1 12.5(c) / 13.3
+        if k not in snap.substances:
+            raise PlanError(f"a display_only binding names substance key {_short(k)} that is absent from the "
+                            "catalog (refused; no substance is ever created)")
+    catalog_keys = sorted(set(smap.values()) | set(display_keys))
+    inputs = {"interchange_sha256": export_sha256,
+              "manifest_sha256": sha256_bytes(canonical_json(manifest)),
+              "aquatic_response_sha256": manifest["aquatic_response_sha256"],
+              "overlap_candidate_list_sha256": manifest["overlap_candidate_list_sha256"]}
+    inputs.update({k: ap.get(k) for k in COVERAGE_REFS})  # null when absent
     plan = Plan(operation_key=manifest["operation_key"], namespace=ns, dra=manifest["dra"], create_dra=create,
-                inputs={"interchange_sha256": export_sha256,
-                        "manifest_sha256": sha256_bytes(canonical_json(manifest)),
-                        "aquatic_response_sha256": manifest["aquatic_response_sha256"],
-                        "overlap_candidate_list_sha256": manifest["overlap_candidate_list_sha256"]},
-                substances={k: snap.substance_rows.get(k) for k in mapped_keys})
+                inputs=inputs, substances={k: snap.substance_rows.get(k) for k in catalog_keys})
 
     stations = {s["station_key"]: s for s in export["stations"]}
     events = {e["event_key"]: e for e in export["events"]}
     ident = {k: event_identity(ns, e) for k, e in events.items()}
-    deferred_events: dict[str, str] = {}
-    deferred_stations: dict[str, str] = {}
+    deferrals = _event_deferrals(export)
+    bounds_ok = bounds_authorized(export, manifest)
 
-    for key, st in stations.items():
-        if st["location"]["state"] != "unlocated":
-            deferred_stations[key] = "LOCATION_NOT_AUTHENTICATED_A2A_OUT_OF_SCOPE"
-    for key, ev in events.items():
-        if ev["station_key"] in deferred_stations:
-            deferred_events[key] = deferred_stations[ev["station_key"]]
-        elif (not _is_calendar_date(ev.get("iso_date")) or ev.get("date_basis") != "source"
-              or ev.get("precision") != "day"):
-            deferred_events[key] = "NO_SOURCE_BACKED_EXACT_DATE"
+    # N1 12.1 / 13.1 / 13.2 / label rule against positions already loaded under this namespace (the in-operation
+    # checks ran in validate_export).
+    cells: dict = {}
+    table_ids: dict = {}
+    page_labels: dict = {}
+    column_labels: dict = {}
+    for occ_key, lp in sorted(snap.existing_positions.items()):
+        loaded = {"occurrence_id": occ_key.split(":", 1)[1], "source_position": lp["source_position"],
+                  "printed_analyte": lp["printed_analyte"]}
+        _check_cell_and_labels(ns, loaded, cells, table_ids, page_labels, column_labels,
+                               f"loaded position {_short(occ_key)}", loaded=True)
+    for r in export["records"]:
+        _check_cell_and_labels(ns, r, cells, table_ids, page_labels, column_labels,
+                               f"interchange.record {r['occurrence_id']}", loaded=True)
 
     # Index non-S8 site rows for the 6a.4(b) check (only when the site join is established).
     site_index: dict[tuple, list] = {}
@@ -530,14 +868,21 @@ def build_plan(export: dict, export_sha256: str, manifest: dict, snap: Snapshot)
     for r in export["records"]:
         occ = f"{ns}:{r['occurrence_id']}"
         ev_key = r["event_key"]
+        kind, reason = kind_of(r, export, manifest, _deferrals=deferrals, _bounds_ok=bounds_ok)
+        bind = binds.get(r["occurrence_id"])
         if r["role"] == "NOT_ANALYZED":
-            plan.na_coverage.append(occ)
+            plan.na_coverage.append(occ)  # every NA record, written or not (13.3)
+        if kind == DEFERRED:
+            # Deferral first for every kind; a deferred position writes nothing and stays counted.
+            plan.deferred.append({"occurrence": occ, "reason": reason, "role": r["role"]})
+            if bind is not None:
+                plan.unused_bindings.append(occ)
             continue
-        if ev_key in deferred_events:
-            plan.deferred.append({"occurrence": occ, "reason": deferred_events[ev_key]})
-            continue
-        if r["role"] == "BOUND" and not bounds_ok:
-            plan.deferred.append({"occurrence": occ, "reason": "BOUND_B4_OR_DISPOSITION_UNRESOLVED"})
+        if kind != "MEASURED":
+            # NOT_ANALYZED / PRINTED_LESS_THAN: never a measurement; source-local unless display-bound.
+            sub = bind["route_to_key"] if bind is not None else None
+            _place_position(plan, snap, _position_row(ns, r, kind, ident[ev_key], sub, disp_ref, bind),
+                            ev_key, used_events, matched_events)
             continue
         sub_key = smap.get(r["analyte_id"])
         if not sub_key:
@@ -546,7 +891,6 @@ def build_plan(export: dict, export_sha256: str, manifest: dict, snap: Snapshot)
         if sub_key not in snap.substances:
             plan.rejected.append({"occurrence": occ, "reason": "SUBSTANCE_NOT_IN_CATALOG"})
             continue
-        bind = binds.get(r["occurrence_id"])
         if bind is None:
             plan.rejected.append({"occurrence": occ, "reason": "MAPPING_REF_MISSING"})
             continue
@@ -569,6 +913,7 @@ def build_plan(export: dict, export_sha256: str, manifest: dict, snap: Snapshot)
             "source_origin": r["origin"], "source_adjudication_ref": r["adjudication_ref"],
             "release_disposition_ref": disp_ref,
         }
+        pos_row = _position_row(ns, r, "MEASURED", ident[ev_key], sub_key, disp_ref, None)
         existing = snap.existing_occurrences.get(occ)
         if existing is not None:
             fields = [k for k in row if k not in ("substance_key",)]
@@ -578,6 +923,8 @@ def build_plan(export: dict, export_sha256: str, manifest: dict, snap: Snapshot)
             if same:
                 plan.matched.append(occ)
                 matched_events.add(ev_key)  # its event/station/DRA content is verified below (6a.4a)
+                # Replay-match its MEASURED position, or BACKFILL it (C1 / PCB4 loaded before the migration).
+                _place_position(plan, snap, pos_row, ev_key, used_events, matched_events)
             else:
                 plan.rejected.append({"occurrence": occ, "reason": "SOURCE_KEY_CONFLICT_CONTENT_DIFFERS"})
             continue
@@ -590,6 +937,7 @@ def build_plan(export: dict, export_sha256: str, manifest: dict, snap: Snapshot)
             continue
         plan.measurements.append(row)
         used_events.add(ev_key)
+        _place_position(plan, snap, pos_row, ev_key, used_events, matched_events, new_measurement=True)
 
     verify_events = used_events | matched_events
     used_stations = {events[k]["station_key"] for k in verify_events}
@@ -642,23 +990,29 @@ def build_plan(export: dict, export_sha256: str, manifest: dict, snap: Snapshot)
     # Reconciliation (6a.4/6a.5): every row ALREADY loaded under this namespace must be
     # re-authorized by the current interchange. A key now NOT_ANALYZED, deferred, rejected, held for
     # review, or absent would otherwise stay loaded (and could later be published) without
-    # authorization: refuse the whole operation pending a separately reviewed retirement.
+    # authorization: refuse the whole operation pending a separately reviewed retirement. N1: the same
+    # for every loaded source position (replay-matched or lifecycle-corrected, else stale).
     stale_occ = sorted(set(snap.existing_occurrences) - set(plan.matched))
     stale_ev = sorted(set(snap.existing_event_keys) - {ident[k] for k in verify_events})
     stale_st = sorted(set(snap.existing_station_keys) - {f"{ns}:{k}" for k in used_stations})
-    if stale_occ or stale_ev or stale_st:
+    kept_positions = ({p["occurrence"] for p in plan.positions_matched}
+                      | {p["source_occurrence_id"] for p in plan.positions_update})
+    stale_pos = sorted(set(snap.existing_positions) - kept_positions)
+    if stale_occ or stale_ev or stale_st or stale_pos:
         raise PlanError(
             "loaded rows no longer authorized by the current interchange (reviewed retirement required): "
-            f"occurrences={stale_occ[:20]} events={stale_ev[:20]} stations={stale_st[:20]}")
+            f"occurrences={stale_occ[:20]} events={stale_ev[:20]} stations={stale_st[:20]} "
+            f"positions={stale_pos[:20]}")
 
     if snap.unlocated_total + len(plan.samples) > CAP:
         raise PlanError("unlocated sample total would exceed the 5000-row RPC cap")
-    # Never create (and audit) an empty release-controlled DRA: when every record is NOT_ANALYZED,
-    # deferred, unmapped, rejected or held for overlap review there is nothing to stage (luna M13 P2).
-    # A replay against an EXISTING DRA that inserts nothing stays valid (no write).
-    if plan.create_dra and not plan.measurements:
-        raise PlanError("no loadable measurements: refusing to create an empty release-controlled DRA "
-                        f"(deferred={len(plan.deferred)} rejected={len(plan.rejected)} "
+    # Never create (and audit) an empty release-controlled DRA: when every record is deferred, unmapped,
+    # rejected or held for overlap review there is nothing to stage (luna M13 P2). N1: a DRA is created when
+    # at least one measurement or source position is inserted. A replay against an EXISTING DRA that inserts
+    # nothing stays valid (no write).
+    if plan.create_dra and not plan.measurements and not plan.positions:
+        raise PlanError("no loadable measurements or source positions: refusing to create an empty "
+                        f"release-controlled DRA (deferred={len(plan.deferred)} rejected={len(plan.rejected)} "
                         f"review_candidates={len(plan.review_candidates)})")
     plan.samples.sort(key=lambda x: x["source_station_key"])
     plan.events.sort(key=lambda x: x["source_event_key"])
@@ -666,6 +1020,10 @@ def build_plan(export: dict, export_sha256: str, manifest: dict, snap: Snapshot)
     plan.rejected.sort(key=lambda x: x["occurrence"])
     plan.deferred.sort(key=lambda x: x["occurrence"])
     plan.review_candidates.sort(key=lambda x: x["occurrence"])
+    plan.positions.sort(key=lambda x: x["source_occurrence_id"])
+    plan.positions_matched.sort(key=lambda x: x["occurrence"])
+    plan.positions_update.sort(key=lambda x: x["source_occurrence_id"])
+    plan.unused_bindings.sort()
     _assert_plan_invariants(plan)
     return plan
 
@@ -698,3 +1056,36 @@ def _assert_plan_invariants(plan: Plan) -> None:
     mixed = {k: v for k, v in units.items() if len(v) > 1}
     if mixed:
         raise PlanError(f"mixed units within a substance: {mixed}")
+    # N1 positions.
+    keys = ([p["source_occurrence_id"] for p in plan.positions] + [p["occurrence"] for p in plan.positions_matched]
+            + [p["source_occurrence_id"] for p in plan.positions_update])
+    _invariant(len(keys) == len(set(keys)), "one source position per occurrence")
+    # Every planned or matched measurement has exactly one MEASURED position (contract 6), and only those.
+    measured = sorted([m["source_occurrence_id"] for m in plan.measurements] + list(plan.matched))
+    measured_pos = sorted([p["source_occurrence_id"] for p in plan.positions if p["position_kind"] == "MEASURED"]
+                          + [p["occurrence"] for p in plan.positions_matched if p["position_kind"] == "MEASURED"]
+                          + [p["source_occurrence_id"] for p in plan.positions_update])
+    _invariant(measured == measured_pos, "every planned or matched measurement has exactly one MEASURED position")
+    planned = {m["source_occurrence_id"]: m for m in plan.measurements}
+    for p in plan.positions_update:
+        _invariant(p["source_occurrence_id"] in planned and p["position_kind"] == "MEASURED",
+                   "a lifecycle correction belongs to a newly planned measurement")
+    for p in plan.positions + plan.positions_update:
+        kind = p["position_kind"]
+        _invariant(kind in KINDS, "position kind")
+        _invariant(isinstance(p["printed_text"], str) and bool(p["printed_text"].strip()), "printed text")
+        if kind == "NOT_ANALYZED":
+            _invariant(p["printed_threshold"] is None and p["printed_unit"] is None, "not-analyzed row shape")
+        elif kind == "PRINTED_LESS_THAN":
+            _invariant(p["printed_text"].startswith("<") and p["printed_threshold"] is not None
+                       and Decimal(p["printed_threshold"]) >= 0 and p["printed_unit"] is not None,
+                       "printed-less-than row shape")
+        else:
+            _invariant(p["printed_threshold"] is None, "measured row shape")
+            m = planned.get(p["source_occurrence_id"])
+            if m is not None:
+                _invariant(all(p[k] == m[k] for k in ("substance_key", "source_event_key", "source_origin",
+                                                      "source_adjudication_ref", "release_disposition_ref")),
+                           "MEASURED position equals its measurement (substance, event, provenance)")
+        if p["substance_key"] is not None and not plan.substances.get(p["substance_key"]):
+            raise PlanError(f"position substance {p['substance_key']} has no canonical catalog row in the snapshot")

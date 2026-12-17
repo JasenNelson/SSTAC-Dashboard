@@ -15,12 +15,24 @@ import {
   parseReleaseControlledDras,
   snapshotShowsS8,
 } from '@/lib/matrix-map/s8-release';
+import {
+  COVERAGE_EXPORT_PAGE_SIZE,
+  COVERAGE_STATUS_LABEL,
+  POSITION_KINDS,
+  fetchCoverage,
+  releaseSignature,
+  type CoveragePayload,
+  type PositionKind,
+  type SourcePositionRow,
+} from '@/lib/matrix-map/coverage';
 import type { ReleaseControlledDra } from '@/app/(dashboard)/matrix-map/types';
 
 export const runtime = 'nodejs';
 
 const ADMIN_ROLES = ['admin', 'matrix_admin'];
-const EXPORT_TYPES = ['selection', 'measurements'] as const;
+const EXPORT_TYPES = ['selection', 'measurements', 'coverage'] as const;
+const MAX_COVERAGE_COLUMNS = 500;
+const COVERAGE_COLUMN_RE = /^[^|]{1,400}\|[^|]{1,400}$/;
 const MEDIUMS = ['all', 'sediment', 'soil', 'water', 'tissue', 'toxicity', 'community'] as const;
 const QA_FLAGS = ['all', 'detected', 'censored'] as const;
 const CLASSIFICATIONS = ['all', 'reference', 'impacted', 'unknown'] as const;
@@ -45,6 +57,8 @@ interface ExportPayload {
     date_to?: string;
   };
   selection_token?: string | null;
+  // N1 coverage export only: the Coverage view's own filters (never the measurement filters).
+  coverage_filters?: { kinds: PositionKind[]; columns: string[] };
 }
 
 interface MeasurementRow {
@@ -182,7 +196,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   const exportResult =
     payload.export_type === 'selection'
       ? await buildSelectionExport(authClient, payload)
-      : await buildMeasurementsExport(authClient, payload);
+      : payload.export_type === 'coverage'
+        ? await buildCoverageExport(authClient, payload)
+        : await buildMeasurementsExport(authClient, payload);
 
   if (exportResult instanceof NextResponse) return exportResult;
 
@@ -215,7 +231,7 @@ function parsePayload(value: unknown): ExportPayload {
   }
   const body = value as Record<string, unknown>;
   if (!isOneOf(body.export_type, EXPORT_TYPES)) {
-    throw new Error('export_type must be selection or measurements');
+    throw new Error('export_type must be selection, measurements or coverage');
   }
   if (!Array.isArray(body.selected_sample_ids)) {
     throw new Error('selected_sample_ids must be an array');
@@ -251,10 +267,35 @@ function parsePayload(value: unknown): ExportPayload {
     export_type: body.export_type,
     selected_sample_ids: selectedIds,
     filters,
+    coverage_filters: body.export_type === 'coverage' ? parseCoverageFilters(body.coverage_filters) : undefined,
     selection_token:
       typeof body.selection_token === 'string' && body.selection_token.trim()
         ? body.selection_token.trim()
         : null,
+  };
+}
+
+function parseCoverageFilters(value: unknown): { kinds: PositionKind[]; columns: string[] } {
+  // Absent -> no coverage filters; present but not a plain object -> reject (never export everything).
+  if (value === undefined) value = {};
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('coverage_filters must be an object');
+  }
+  const raw = value as Record<string, unknown>;
+  const kinds = raw.kinds === undefined ? [] : raw.kinds;
+  const columns = raw.columns === undefined ? [] : raw.columns;
+  if (!Array.isArray(kinds) || !kinds.every((k) => isOneOf(k, POSITION_KINDS))) {
+    throw new Error('coverage_filters.kinds must contain coverage status values');
+  }
+  if (
+    !Array.isArray(columns) || columns.length > MAX_COVERAGE_COLUMNS
+    || !columns.every((c) => typeof c === 'string' && COVERAGE_COLUMN_RE.test(c))
+  ) {
+    throw new Error('coverage_filters.columns must contain <table id>|<analyte id> strings');
+  }
+  return {
+    kinds: [...new Set(kinds as PositionKind[])].sort(),
+    columns: [...new Set(columns as string[])].sort(),
   };
 }
 
@@ -538,6 +579,138 @@ async function buildMeasurementsExport(
   };
 }
 
+const COVERAGE_CSV_HEADER = [
+  'sample_id',
+  'sample_station_id',
+  'event_date',
+  'date_precision',
+  'status',
+  'source_table_id',
+  'source_analyte_id',
+  'printed_analyte',
+  'substance_key',
+  'printed_text',
+  'printed_less_than_threshold_dl_meaning_not_established',
+  'printed_unit',
+  'stored_measurement_value',
+  'stored_measurement_unit',
+  'stored_measurement_qualifier',
+  'stored_measurement_censored',
+  'source_dra_id',
+  'source_dra_title',
+  'release_caveat',
+  'coordinate_state',
+  'source_occurrence_id',
+  'source_table_label',
+  'source_page',
+  'source_row_index',
+  'source_physical_column_index',
+  'original_line_sha256',
+];
+
+function coverageTotalsSignature(page: CoveragePayload): string {
+  return JSON.stringify([page.filtered_total, page.counts_by_kind, releaseSignature(page.release_controlled_dras)]);
+}
+
+/**
+ * N1 coverage export: pages fetch_coverage_with_release_state (p_limit 1000) with the Coverage
+ * view's own kinds/columns until filtered_total rows are collected. If filtered_total, the counts
+ * by kind or the release caveat change between pages, or the pages do not add up to filtered_total,
+ * the export is refused: there is never a partial file. Source positions are never measurements:
+ * the CSV carries the printed text and, for MEASURED rows only, the stored measurement fields.
+ */
+async function buildCoverageExport(
+  authClient: SupabaseClient,
+  payload: ExportPayload,
+): Promise<{ csv: string; filename: string; rowCount: number; byteLength: number } | NextResponse> {
+  const filters = payload.coverage_filters ?? { kinds: [], columns: [] };
+  const client = authClient as unknown as Parameters<typeof fetchCoverage>[0];
+  const positions: SourcePositionRow[] = [];
+  let first: CoveragePayload | null = null;
+  let firstSignature = '';
+  let offset = 0;
+  for (;;) {
+    const result = await fetchCoverage(client, {
+      sampleIds: payload.selected_sample_ids,
+      kinds: filters.kinds,
+      columns: filters.columns,
+      limit: COVERAGE_EXPORT_PAGE_SIZE,
+      offset,
+    });
+    if (result.status === 'absent') {
+      return NextResponse.json({ error: 'coverage_not_available' }, { status: 404 });
+    }
+    if (result.status === 'unavailable') {
+      return NextResponse.json({ error: 'coverage_refetch_failed' }, { status: 500 });
+    }
+    const page = result.payload;
+    if (first === null) {
+      first = page;
+      firstSignature = coverageTotalsSignature(page);
+    } else if (coverageTotalsSignature(page) !== firstSignature) {
+      return NextResponse.json(
+        { error: 'coverage_changed_during_export', detail: 'Coverage records changed while exporting; no file was produced. Try again.' },
+        { status: 409 },
+      );
+    }
+    positions.push(...page.positions);
+    if (new Set(positions.map((p) => p.source_occurrence_id)).size !== positions.length) {
+      return NextResponse.json(
+        { error: 'coverage_duplicate_rows', detail: 'Coverage pages overlapped (duplicate source records); no file was produced. Try again.' },
+        { status: 409 },
+      );
+    }
+    offset += COVERAGE_EXPORT_PAGE_SIZE;
+    if (positions.length >= first.filtered_total || offset >= first.filtered_total) break;
+    // A page that returned nothing before filtered_total rows were collected cannot make progress.
+    if (page.positions.length === 0) break;
+  }
+  if (first === null || positions.length !== first.filtered_total) {
+    return NextResponse.json(
+      { error: 'coverage_incomplete', detail: 'Coverage pages did not add up to the reported total; no file was produced.' },
+      { status: 409 },
+    );
+  }
+  const releaseByDra = buildReleaseControlMap(first.release_controlled_dras);
+  const csv = rowsToCsv([
+    COVERAGE_CSV_HEADER,
+    ...positions.map((row) => [
+      row.sample_id,
+      row.sample_station_id,
+      row.event_date ?? '',
+      row.date_precision,
+      COVERAGE_STATUS_LABEL[row.position_kind],
+      row.source_table_id,
+      row.source_analyte_id,
+      row.printed_analyte,
+      row.substance_key ?? '',
+      row.printed_text,
+      row.printed_threshold ?? '',
+      row.printed_unit ?? '',
+      row.stored_measurement_value ?? '',
+      row.stored_measurement_unit ?? '',
+      row.stored_measurement_qualifier ?? '',
+      row.stored_measurement_censored ?? '',
+      row.source_dra_id ?? '',
+      row.source_dra_title ?? '',
+      (row.source_dra_id && releaseByDra[row.source_dra_id]?.release_caveat) || '',
+      row.coordinate_state,
+      row.source_occurrence_id,
+      row.source_table_label,
+      String(row.source_page),
+      String(row.source_row_index),
+      String(row.source_physical_column_index),
+      row.original_line_sha256,
+    ]),
+  ]);
+  return {
+    csv,
+    filename: datedFilename('matrix-map-coverage'),
+    rowCount: positions.length,
+    byteLength: Buffer.byteLength(csv, 'utf8'),
+  };
+}
+
 function releaseStatisticsExcluded(
   draId: string | null,
   releaseByDra: ReturnType<typeof buildReleaseControlMap>,
@@ -613,11 +786,21 @@ async function writeExportAudit({
   rowCount: number;
   byteLength: number;
 }): Promise<true | NextResponse> {
-  const filterSummary = {
-    export_type: payload.export_type,
-    selected_sample_count: payload.selected_sample_ids.length,
-    filters: payload.filters ?? {},
-  };
+  const filterSummary = payload.export_type === 'coverage'
+    ? {
+        export_type: payload.export_type,
+        selected_sample_count: payload.selected_sample_ids.length,
+        filters: {
+          kinds: payload.coverage_filters?.kinds ?? [],
+          columns: payload.coverage_filters?.columns ?? [],
+        },
+        row_count: rowCount,
+      }
+    : {
+        export_type: payload.export_type,
+        selected_sample_count: payload.selected_sample_ids.length,
+        filters: payload.filters ?? {},
+      };
 
   const { error: exportAuditError } = await serviceClient
     .schema('matrix_map')

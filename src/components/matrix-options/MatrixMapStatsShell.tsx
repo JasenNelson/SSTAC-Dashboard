@@ -15,6 +15,7 @@ import { useMatrixMapFilterStore } from '@/stores/matrix-map/filterStore';
 import { useMatrixMapSelectionStore } from '@/stores/matrix-map/selectionStore';
 import { useMatrixMapReleaseControlStore } from '@/stores/matrix-map/releaseControlStore';
 import { RELEASE_UNKNOWN_MESSAGE, s3DraIdSet, type RowsReleaseState } from '@/lib/matrix-map/s8-release';
+import { carriesSourcePosition } from '@/lib/matrix-map/coverage';
 import { MatrixMapSelectionStats } from './MatrixMapSelectionStats';
 
 const NO_EXCLUSIONS: ReadonlySet<string> = new Set();
@@ -23,6 +24,8 @@ const PENDING_ROWS_RELEASE: RowsReleaseState = { status: 'pending' };
 
 export function MatrixMapStatsShell() {
   const rows = useMatrixMapMeasurementStore((s) => s.rows);
+  // N1: a row that carries a source position is never a statistics input.
+  const sourcePositionRows = useMemo(() => rows.some((row) => carriesSourcePosition(row)), [rows]);
   const isLoading = useMatrixMapMeasurementStore((s) => s.isLoading);
   const errorMessage = useMatrixMapMeasurementStore((s) => s.errorMessage);
   const selectedIdKey = useMatrixMapMeasurementStore((s) => s.selectedIdKey);
@@ -56,7 +59,16 @@ export function MatrixMapStatsShell() {
       data-testid="matrix-map-left-panel-stats-shell"
       className="space-y-1"
     >
-      {releaseUnknown && selectedSampleIds.length > 0 && (
+      {sourcePositionRows && (
+        <div
+          data-testid="matrix-map-stats-unavailable"
+          role="alert"
+          className="rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-3 text-xs text-amber-900 dark:text-amber-100 leading-relaxed"
+        >
+          Statistics unavailable
+        </div>
+      )}
+      {!sourcePositionRows && releaseUnknown && selectedSampleIds.length > 0 && (
         <div
           data-testid="matrix-map-stats-release-unknown"
           role="alert"
@@ -65,7 +77,7 @@ export function MatrixMapStatsShell() {
           {RELEASE_UNKNOWN_MESSAGE}
         </div>
       )}
-      {releaseUnknown && selectedSampleIds.length > 0 ? (
+      {sourcePositionRows ? null : releaseUnknown && selectedSampleIds.length > 0 ? (
         // Fail closed: without the release-control map, S3 rows cannot be excluded.
         null
       ) : releasePending && selectedSampleIds.length > 0 ? (

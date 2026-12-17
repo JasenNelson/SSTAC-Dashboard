@@ -7,11 +7,13 @@ Usage:  <venv python> scripts/matrix-map/s8/replica/test_release_control_replica
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import pathlib
 import subprocess
 import sys
+import threading
 import time
 import unittest
 import uuid
@@ -23,9 +25,19 @@ ROOT = pathlib.Path(__file__).resolve().parents[4]
 BOOTSTRAP = pathlib.Path(__file__).with_name("bootstrap_live_shape.sql")
 MIGRATION = pathlib.Path(os.environ.get("S8_MIGRATION_PATH") or
                          ROOT / "supabase" / "migrations" / "20261208120000_matrix_map_s8_release_control.sql")
+# N1 coverage migration (source positions). Applied after MIGRATION by default, so every replica suite
+# runs against the post-N1 state; S8_N1_MIGRATION_PATH=none runs the suites against M alone.
+_N1_ENV = os.environ.get("S8_N1_MIGRATION_PATH")
+N1_MIGRATION = (None if (_N1_ENV or "").strip().lower() == "none" else pathlib.Path(
+    _N1_ENV or ROOT / "supabase" / "migrations" / "20261214120000_matrix_map_s8_source_positions.sql"))
 IMAGE = "postgis/postgis:17-3.5-alpine"
 CONTAINER = f"s8-release-control-replica-{uuid.uuid4().hex[:8]}"
 PASSWORD = "local-replica-only"
+# Hang safety (N1 review P3-8): every replica connection carries a session statement_timeout and lock_timeout
+# (a test or the loader may SET LOCAL tighter ones), and a watchdog removes the container and exits the process
+# if a suite runs longer than S8_REPLICA_WATCHDOG_S seconds; atexit removes it on any normal exit.
+SESSION_OPTIONS = "-c statement_timeout=300s -c lock_timeout=60s"
+WATCHDOG_SECONDS = int(os.environ.get("S8_REPLICA_WATCHDOG_S") or 1800)
 
 ADMIN = str(uuid.UUID(int=1))
 ADMIN2 = str(uuid.UUID(int=2))
@@ -37,12 +49,22 @@ def _docker(*args: str, check: bool = True) -> subprocess.CompletedProcess:
 
 
 class Replica:
+    """One disposable container. `superuser` is the bootstrap superuser (POSTGRES_USER); the default keeps the
+    historical shape (postgres is SUPERUSER). The N1 applier suite uses superuser='supabase_admin' so that a
+    separately created `postgres` can be shaped like live (NOSUPERUSER, BYPASSRLS)."""
     port: int
+    _watchdog: threading.Timer | None = None
+
+    def __init__(self, container: str = CONTAINER, superuser: str = "postgres") -> None:
+        self.container, self.superuser = container, superuser
 
     def start(self) -> None:
-        _docker("run", "-d", "--rm", "--name", CONTAINER, "-e", f"POSTGRES_PASSWORD={PASSWORD}",
+        atexit.register(self.stop)
+        self._arm_watchdog()
+        _docker("run", "-d", "--rm", "--name", self.container, "-e", f"POSTGRES_PASSWORD={PASSWORD}",
+                "-e", f"POSTGRES_USER={self.superuser}", "-e", "POSTGRES_DB=postgres",
                 "-p", "127.0.0.1::5432", IMAGE)
-        out = _docker("port", CONTAINER, "5432/tcp").stdout.strip().splitlines()[0]
+        out = _docker("port", self.container, "5432/tcp").stdout.strip().splitlines()[0]
         self.port = int(out.rsplit(":", 1)[1])
         deadline = time.time() + 90
         while True:
@@ -59,12 +81,25 @@ class Replica:
                     raise
                 time.sleep(1)
 
-    def stop(self) -> None:
-        _docker("rm", "-f", CONTAINER, check=False)
+    def _arm_watchdog(self) -> None:
+        def expire() -> None:
+            sys.stderr.write(f"replica watchdog: suite exceeded {WATCHDOG_SECONDS}s; removing {self.container} and "
+                             "exiting with status 2\n")
+            sys.stderr.flush()
+            _docker("rm", "-f", self.container, check=False)
+            os._exit(2)
+        self._watchdog = threading.Timer(WATCHDOG_SECONDS, expire)
+        self._watchdog.daemon = True
+        self._watchdog.start()
 
-    def connect(self):
-        return psycopg2.connect(host="127.0.0.1", port=self.port, user="postgres",
-                                password=PASSWORD, dbname="postgres", connect_timeout=3)
+    def stop(self) -> None:
+        if self._watchdog is not None:
+            self._watchdog.cancel()
+        _docker("rm", "-f", self.container, check=False)
+
+    def connect(self, user: str | None = None, password: str = PASSWORD, **kw):
+        return psycopg2.connect(host="127.0.0.1", port=self.port, user=user or self.superuser, password=password,
+                                dbname="postgres", connect_timeout=3, options=SESSION_OPTIONS, **kw)
 
 
 REPLICA = Replica()
@@ -80,7 +115,12 @@ def setUpModule() -> None:  # noqa: N802
         raise
 
 
-def _bootstrap() -> None:
+def apply_n1_migration(cur) -> None:
+    if N1_MIGRATION is not None:
+        cur.execute(N1_MIGRATION.read_text(encoding="utf-8"))
+
+
+def _bootstrap(apply_n1: bool = True) -> None:
     conn = REPLICA.connect()
     conn.autocommit = True
     with conn.cursor() as cur:
@@ -112,6 +152,8 @@ def _bootstrap() -> None:
             PRE_S8_SNAPSHOTS[uid] = cur.fetchone()[0]
             cur.execute("ROLLBACK")
         cur.execute(MIGRATION.read_text(encoding="utf-8"))
+        if apply_n1:
+            apply_n1_migration(cur)
     conn.close()
 
 
