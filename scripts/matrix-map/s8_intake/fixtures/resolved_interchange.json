@@ -1,0 +1,176 @@
+{
+  "approvals": {
+    "b4": "NOT_ESTABLISHED",
+    "extraction_fidelity_ref": "SYN-FID-1",
+    "load_permission": false,
+    "staging_policy_ack_ref": "SYN-ACK-1"
+  },
+  "boundaries": {
+    "audience": [
+      "admin",
+      "matrix_admin"
+    ],
+    "member_hidden_metadata": "DENIED_MUST_SUPPRESS_BEFORE_LOAD",
+    "statistics_mode": "S3"
+  },
+  "events": [
+    {
+      "date_basis": "source",
+      "depth_bottom_printed": "0.10",
+      "depth_reference": "below ground surface",
+      "depth_top_printed": "0.00",
+      "depth_unit": "m",
+      "event_key": "EV-1",
+      "iso_date": "2001-01-01",
+      "lab_id": "L-1",
+      "precision": "day",
+      "printed_date": "2001-01-01",
+      "sample_label": "S-1",
+      "station_key": "ST-1"
+    },
+    {
+      "date_basis": "source",
+      "depth_bottom_printed": "0.10",
+      "depth_reference": "below ground surface",
+      "depth_top_printed": "0.00",
+      "depth_unit": "m",
+      "event_key": "EV-2",
+      "iso_date": "2001-01-02",
+      "lab_id": "L-2",
+      "precision": "day",
+      "printed_date": "2001-01-02",
+      "sample_label": "S-2",
+      "station_key": "ST-2"
+    },
+    {
+      "date_basis": "source",
+      "depth_bottom_printed": "0.10",
+      "depth_reference": "below ground surface",
+      "depth_top_printed": "0.00",
+      "depth_unit": "m",
+      "event_key": "EV-3",
+      "iso_date": "2001-01-03",
+      "lab_id": "L-3",
+      "precision": "day",
+      "printed_date": "2001-01-03",
+      "sample_label": "S-3",
+      "station_key": "ST-3"
+    }
+  ],
+  "hold": {
+    "consumer_hold": "CONSUMER_HOLD",
+    "normalization": "NOT_NORMALIZED",
+    "scientific_acceptance": "NOT_ASSESSED",
+    "typed_export": "NONE"
+  },
+  "records": [
+    {
+      "adjudication_ref": "ADJ-R1",
+      "analyte_id": "AN-A",
+      "candidate_id": "cand-R1",
+      "candidate_input": "synthetic_candidate",
+      "event_key": "EV-1",
+      "number": "1.0",
+      "occurrence_id": "R1",
+      "origin": "S8_NEW",
+      "original_line_number": 1,
+      "original_line_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "original_role": "MEASUREMENT",
+      "printed_analyte": "Analyte AN-A",
+      "printed_text": "1.0",
+      "role": "POINT",
+      "source_position": {
+        "page": 1,
+        "physical_column_index": 1,
+        "row_index": 1,
+        "table": "T1"
+      },
+      "unit": "mg/kg"
+    },
+    {
+      "adjudication_ref": "ADJ-R2",
+      "analyte_id": "AN-A",
+      "candidate_id": "cand-R2",
+      "candidate_input": "synthetic_candidate",
+      "event_key": "EV-2",
+      "number": "1.0",
+      "occurrence_id": "R2",
+      "origin": "S8_NEW",
+      "original_line_number": 2,
+      "original_line_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "original_role": "MEASUREMENT",
+      "printed_analyte": "Analyte AN-A",
+      "printed_text": "1.0",
+      "role": "POINT",
+      "source_position": {
+        "page": 1,
+        "physical_column_index": 1,
+        "row_index": 2,
+        "table": "T1"
+      },
+      "unit": "mg/kg"
+    },
+    {
+      "adjudication_ref": "ADJ-R3",
+      "analyte_id": "AN-A",
+      "candidate_id": "cand-R3",
+      "candidate_input": "synthetic_candidate",
+      "event_key": "EV-3",
+      "number": "1.0",
+      "occurrence_id": "R3",
+      "origin": "S8_NEW",
+      "original_line_number": 3,
+      "original_line_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "original_role": "MEASUREMENT",
+      "printed_analyte": "Analyte AN-A",
+      "printed_text": "1.0",
+      "role": "POINT",
+      "source_position": {
+        "page": 1,
+        "physical_column_index": 1,
+        "row_index": 3,
+        "table": "T1"
+      },
+      "unit": "mg/kg"
+    }
+  ],
+  "schema": "s8-held-staging-interchange/v1",
+  "source_document": {
+    "label": "synthetic intake fixture source",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "stations": [
+    {
+      "location": {
+        "coordinates": [
+          -101.0,
+          46.0
+        ],
+        "precision": "SYNTHETIC_SURVEYED_10M",
+        "provenance_ref": "SYN-COORD-AUTH-1",
+        "srid": 4326,
+        "state": "located"
+      },
+      "station_key": "ST-1",
+      "station_label": "Synthetic station 1"
+    },
+    {
+      "location": {
+        "state": "unlocated"
+      },
+      "station_key": "ST-2",
+      "station_label": "Synthetic station 2"
+    },
+    {
+      "location": {
+        "state": "unlocated",
+        "unlocated_disposition": {
+          "disposition_ref": "SYN-UNLOC-DISP-1",
+          "evidence_ref": "SYN-UNLOC-EVID-1"
+        }
+      },
+      "station_key": "ST-3",
+      "station_label": "Synthetic station 3"
+    }
+  ]
+}

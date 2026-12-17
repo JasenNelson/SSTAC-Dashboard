@@ -16,3 +16,6 @@ public/Jermilova/** -text
 viewers/jermilova-public/published-mirror.json -text
 viewers/jermilova-public/asset-manifest.json -text
 viewers/jermilova-public/public/** -text
+# The S8 intake regression fixtures pin each other by SHA-256 (manifest -> interchange and
+# binding file), so no checkout may rewrite their line endings.
+scripts/matrix-map/s8_intake/fixtures/** -text

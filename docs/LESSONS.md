@@ -3877,8 +3877,76 @@ Verify the tool's default and the data's vocabulary before trusting a guard buil
 
 ---
 
-**Last Updated:** December 11, 2026 (migration that owns BEGIN/COMMIT; read-only and review tooling traps)
-**Lesson Count:** 2026-06-08 added 4 (3 HIGH, 1 MEDIUM); 2026-07-13 added 1 (HIGH); 2026-07-21 added 1 (HIGH); 2026-08-05 added 2 (2 HIGH); 2026-08-06 added 1 (HIGH); 2026-08-10 added 1 (HIGH); 2026-10-15 added 1 (MEDIUM); 2026-11-20 added 1 (HIGH); 2026-12-11 added 2 (1 HIGH, 1 MEDIUM); prior totals not re-tallied.
+## 2026-12-17 - Mutual GREEN requires both required reviewer lanes to review the same exact bytes [HIGH]
+
+**Area:** Review discipline / commit and ship gates
+**Impact:** HIGH (decides whether a commit, push or write may claim mutual GREEN)
+**Status:** Documented (owner rule, recorded at the S8 post-D reproducibility closeout)
+
+### Problem or Discovery
+Owner rule: mutual GREEN requires both required reviewer lanes to review the same exact bytes;
+one-sided GREEN is incomplete.
+
+### Root Cause or Context
+When the required lanes review different bytes (an earlier or later revision, or a different subset
+of the files), each verdict covers only the bytes that lane saw. No set of bytes then has a GREEN
+from every required lane, even though each lane reported GREEN, so the pair proves no agreement on
+anything that could be committed or run.
+
+### Solution or Pattern
+- Record the exact artifact each lane reviewed (commit, diff or file sha256) next to its verdict.
+- Claim mutual GREEN only when every required lane's GREEN names the same artifact identity.
+- After any change to the reviewed bytes, the earlier GREENs do not carry forward: re-review the
+  new bytes in every required lane.
+- Until that holds, report the state as one-sided GREEN (incomplete), never as mutual GREEN.
+
+### File References
+- `docs/GATE_MODE_SOP.md` section 6 (`/codex-review` mutual-agreement loop)
+
+### Key Takeaway
+A GREEN is a statement about specific bytes; mutual GREEN exists only when every required lane says
+it about the same bytes.
+
+---
+
+## 2026-12-17 - S8 wrappers using pycache_prefix must create and verify an empty directory before launch [MEDIUM]
+
+**Area:** Python tooling / run reproducibility (S8 scripts)
+**Impact:** MEDIUM (bytecode location is part of what a reviewed run actually executed)
+**Status:** Documented (owner rule, recorded at the S8 post-D reproducibility closeout)
+
+### Problem or Discovery
+Owner rule: S8 wrappers using `pycache_prefix` must create and verify an existing empty directory
+before launch, with refusal coverage for missing, nonempty or wrong-type paths.
+
+### Root Cause or Context
+`-X pycache_prefix=<dir>` (or `PYTHONPYCACHEPREFIX`) moves bytecode out of the source tree, which
+also keeps `__pycache__` out of the S8 loader directory. The interpreter does not check the path for
+the wrapper: it creates a missing directory without complaint, so a mistyped path goes unnoticed; a
+nonempty directory can carry bytecode from an earlier run, so the run no longer shows that it
+compiled only the bytes under review; and a path that is not a directory makes bytecode writes fail
+silently.
+
+### Solution or Pattern
+- The wrapper creates a fresh directory for the run, then verifies that it exists, is a directory
+  (not a file or a link) and is empty, before launching Python.
+- It refuses, and launches nothing, when the path is missing after creation, nonempty, or of the
+  wrong type.
+- Each refusal has its own test: missing, nonempty and wrong-type paths are all proven to refuse.
+
+### File References
+- `scripts/matrix-map/s8/` (the S8 scripts these wrappers launch)
+- `scripts/matrix-map/s8/s8_aquatic_load.py` (`verify_code_identity`, which tolerates only
+  `__pycache__` as an untracked entry in the loader directory)
+
+### Key Takeaway
+Treat the bytecode directory as a run input: create it, prove it is an empty directory, and refuse
+to launch otherwise.
+
+---
+
+**Last Updated:** December 17, 2026 (mutual GREEN on the same exact bytes; pycache_prefix empty-directory guard)
+**Lesson Count:** 2026-06-08 added 4 (3 HIGH, 1 MEDIUM); 2026-07-13 added 1 (HIGH); 2026-07-21 added 1 (HIGH); 2026-08-05 added 2 (2 HIGH); 2026-08-06 added 1 (HIGH); 2026-08-10 added 1 (HIGH); 2026-10-15 added 1 (MEDIUM); 2026-11-20 added 1 (HIGH); 2026-12-11 added 2 (1 HIGH, 1 MEDIUM); 2026-12-17 added 2 (1 HIGH, 1 MEDIUM); prior totals not re-tallied.
 **Security Status:** Phase 2 COMPLETE - All 5 tasks done, 3 critical vulnerabilities fixed, 6 security headers added
 **Refactoring Status:** TWGReviewClient Phase 2 COMPLETE (deployed, enables Phase 3 lazy loading)
 **Maintained By:** Claude Sessions with /update-docs skill
