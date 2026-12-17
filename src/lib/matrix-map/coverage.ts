@@ -1,9 +1,16 @@
-// N1 coverage: client contract for matrix_map.fetch_coverage_with_release_state.
+// N1 coverage: client contract for matrix_map.fetch_coverage_with_release_state_v2.
 //
-// A "source position" is a recorded table cell of an S8 source: a measurement, a source "NA"
-// (not analyzed), or a printed less-than whose detection-limit meaning is not established. It is
+// A "source position" is a recorded table cell of a release-controlled source (S8 or a retained
+// cohort): a measurement, a source "NA" (not analyzed), a printed less-than whose detection-limit
+// meaning is not established, or a printed token whose meaning is not established. It is
 // deliberately NOT a measurement row: the type has no value, unit, detection_limit, qualifier or
 // censored field, and the normaliser fails closed (throws) on any field or kind it does not know.
+//
+// The client calls ONLY matrix_map.fetch_coverage_with_release_state_v2 (20261217120000). V1
+// (fetch_coverage_with_release_state, 20261214120000) stays live and unchanged for the pinned S8
+// loader, but it is never called here and there is no fallback to it: if V2 is absent the result is
+// 'absent' (fail closed). Every V2 count object has exactly four keys (printed_uninterpreted
+// included); a three-key (V1-shaped) count object is refused.
 //
 // Plain ASCII only (code point <= 127).
 
@@ -14,20 +21,47 @@ import {
   type S8RpcClient,
 } from '@/lib/matrix-map/s8-release';
 
-export const COVERAGE_RPC_NAME = 'fetch_coverage_with_release_state';
+export const COVERAGE_RPC_NAME = 'fetch_coverage_with_release_state_v2';
 /** The RPC accepts at most this many sample ids (as the map); the client never sends more. */
 export const COVERAGE_MAX_SELECTED_IDS = 5000;
 export const COVERAGE_PAGE_SIZE = 100;
 export const COVERAGE_EXPORT_PAGE_SIZE = 1000;
 
-export const POSITION_KINDS = ['MEASURED', 'NOT_ANALYZED', 'PRINTED_LESS_THAN'] as const;
+export const POSITION_KINDS = ['MEASURED', 'NOT_ANALYZED', 'PRINTED_LESS_THAN', 'PRINTED_UNINTERPRETED'] as const;
 export type PositionKind = (typeof POSITION_KINDS)[number];
 
 export const COVERAGE_STATUS_LABEL: Record<PositionKind, string> = {
   MEASURED: 'Measured',
   NOT_ANALYZED: 'Not analyzed (source NA)',
   PRINTED_LESS_THAN: 'Printed less-than (detection-limit meaning not established)',
+  PRINTED_UNINTERPRETED: 'Printed token, meaning not established',
 };
+
+/** Analyte axis of a source analyte id: 's8:col:<n>' (analytes are columns) or 'row:<n>' (transposed tables). */
+export type AnalyteAxis = 'column' | 'row';
+export interface AnalyteId {
+  axis: AnalyteAxis;
+  /** physical_column_index (column axis) or physical_row_index (row axis). */
+  index: number;
+}
+// Exactly the two forms the table CHECK derives; the index is a canonical non-negative integer (no sign, no
+// leading zero, no fraction, no whitespace).
+const ANALYTE_ID_RE = /^(s8:col|row):(0|[1-9][0-9]*)$/;
+/** '<source document sha256>:p<page>:t<first 16 hex of sha256(table label)>' (the table CHECK's form). */
+export const SOURCE_TABLE_ID_RE = /^[0-9a-f]{64}:p[1-9][0-9]*:t[0-9a-f]{16}$/;
+
+/** The only way axis and index are derived from a source analyte id. null for anything else. */
+export function parseAnalyteId(sourceAnalyteId: string): AnalyteId | null {
+  const m = ANALYTE_ID_RE.exec(sourceAnalyteId);
+  if (!m) return null;
+  const index = Number(m[2]);
+  if (!Number.isSafeInteger(index)) return null;
+  return { axis: m[1] === 'row' ? 'row' : 'column', index };
+}
+
+export function analyteAxisOf(sourceAnalyteId: string): AnalyteAxis | null {
+  return parseAnalyteId(sourceAnalyteId)?.axis ?? null;
+}
 
 export interface SourcePositionRow {
   sample_id: string;
@@ -64,6 +98,7 @@ export interface CoverageKindCounts {
   measured: number;
   not_analyzed: number;
   printed_less_than: number;
+  printed_uninterpreted: number;
 }
 
 export interface CoverageDraCounts extends CoverageKindCounts {
@@ -144,6 +179,18 @@ function nullString(value: unknown, what: string): string | null {
   return value;
 }
 
+function reqTableId(value: unknown, what: string): string {
+  const s = reqString(value, what);
+  if (!SOURCE_TABLE_ID_RE.test(s)) fail(`${what} is not a source table id`);
+  return s;
+}
+
+function reqAnalyteId(value: unknown, what: string): string {
+  const s = reqString(value, what);
+  if (parseAnalyteId(s) === null) fail(`${what} is not 's8:col:<n>' or 'row:<n>'`);
+  return s;
+}
+
 function reqCount(value: unknown, what: string): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) fail(what);
   return value;
@@ -181,9 +228,9 @@ export function normalizeSourcePositionRow(value: unknown): SourcePositionRow {
     date_precision: reqString(row.date_precision, 'date_precision', true),
     position_kind: kind,
     source_occurrence_id: reqString(row.source_occurrence_id, 'source_occurrence_id'),
-    source_table_id: reqString(row.source_table_id, 'source_table_id'),
+    source_table_id: reqTableId(row.source_table_id, 'source_table_id'),
     source_table_label: reqString(row.source_table_label, 'source_table_label', true),
-    source_analyte_id: reqString(row.source_analyte_id, 'source_analyte_id'),
+    source_analyte_id: reqAnalyteId(row.source_analyte_id, 'source_analyte_id'),
     printed_analyte: reqString(row.printed_analyte, 'printed_analyte', true),
     substance_key: nullString(row.substance_key, 'substance_key'),
     substance_display_name: nullString(row.substance_display_name, 'substance_display_name'),
@@ -223,15 +270,23 @@ export function normalizeSourcePositionRow(value: unknown): SourcePositionRow {
       fail('incomplete printed less-than position (threshold, unit and printed < text are required)');
     }
   }
+  // A printed token whose meaning is not established keeps its verbatim, non-blank printed text. Blank means
+  // exactly what the table CHECK means: PostgreSQL btrim() with no character list strips SPACES only, so a
+  // spaces-only text is refused and a tab or NBSP token (allowed by the CHECK) is accepted, never failing the
+  // page. Threshold and stored measurement fields are already refused above; the unit may be null.
+  if (kind === 'PRINTED_UNINTERPRETED' && /^ *$/.test(out.printed_text)) {
+    fail('printed token position without printed text');
+  }
   return out;
 }
 
+const COUNT_KEYS = ['measured', 'not_analyzed', 'printed_less_than', 'printed_uninterpreted'] as const;
+
+/** Exactly the four V2 count keys (plus the caller's extra keys); a three-key (V1) object is refused. */
 function parseKindCounts(value: unknown, what: string, extra: readonly string[] = []): Record<string, unknown> {
   const record = asRecord(value, what);
-  exactKeys(record, ['measured', 'not_analyzed', 'printed_less_than', ...extra], what);
-  reqCount(record.measured, what);
-  reqCount(record.not_analyzed, what);
-  reqCount(record.printed_less_than, what);
+  exactKeys(record, [...COUNT_KEYS, ...extra], what);
+  for (const key of COUNT_KEYS) reqCount(record[key], what);
   return record;
 }
 
@@ -240,6 +295,7 @@ function kindCounts(record: Record<string, unknown>): CoverageKindCounts {
     measured: record.measured as number,
     not_analyzed: record.not_analyzed as number,
     printed_less_than: record.printed_less_than as number,
+    printed_uninterpreted: record.printed_uninterpreted as number,
   };
 }
 
@@ -278,10 +334,16 @@ export function parseCoveragePayload(data: unknown): CoveragePayload {
     if (!Array.isArray(rec.bound_catalog_names) || !rec.bound_catalog_names.every((n) => typeof n === 'string')) {
       fail('bound_catalog_names is not a string array');
     }
+    const sourceTableId = reqTableId(rec.source_table_id, 'facet source_table_id');
+    const sourceAnalyteId = reqAnalyteId(rec.source_analyte_id, 'facet source_analyte_id');
+    const columnKey = reqString(rec.column_key, 'column_key');
+    if (columnKey !== columnFilterValue(sourceTableId, sourceAnalyteId)) {
+      fail('column_key is not <source_table_id>|<source_analyte_id>');
+    }
     return {
-      column_key: reqString(rec.column_key, 'column_key'),
-      source_table_id: reqString(rec.source_table_id, 'facet source_table_id'),
-      source_analyte_id: reqString(rec.source_analyte_id, 'facet source_analyte_id'),
+      column_key: columnKey,
+      source_table_id: sourceTableId,
+      source_analyte_id: sourceAnalyteId,
       printed_label: reqString(rec.printed_label, 'printed_label', true),
       source_table_label: reqString(rec.source_table_label, 'facet source_table_label', true),
       bound_catalog_names: rec.bound_catalog_names as string[],
@@ -393,7 +455,7 @@ export function classifyCoverageError(
   return 'unavailable';
 }
 
-/** Never throws. The RPC is called as matrix_map.fetch_coverage_with_release_state. */
+/** Never throws. The RPC is called as matrix_map.fetch_coverage_with_release_state_v2 (COVERAGE_RPC_NAME). */
 export async function fetchCoverage(
   client: S8RpcClient,
   request: CoverageRequest,

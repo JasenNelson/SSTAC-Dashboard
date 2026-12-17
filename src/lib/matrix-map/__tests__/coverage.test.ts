@@ -129,12 +129,12 @@ describe('classifyCoverageError', () => {
 });
 
 describe('fetchCoverage', () => {
-  it('calls matrix_map.fetch_coverage_with_release_state with the contract arguments (NULL for no filter)', async () => {
+  it('calls matrix_map.fetch_coverage_with_release_state_v2 with the contract arguments (NULL for no filter)', async () => {
     const { rpc, client } = clientReturning({ data: wirePayload(), error: null });
     const result = await fetchCoverage(client, { sampleIds: ['s1', 's2'], kinds: [], columns: [], limit: 100, offset: 0 });
     expect(result.status).toBe('ok');
     expect(client.schema).toHaveBeenCalledWith('matrix_map');
-    expect(rpc).toHaveBeenCalledWith('fetch_coverage_with_release_state', {
+    expect(rpc).toHaveBeenCalledWith('fetch_coverage_with_release_state_v2', {
       p_sample_ids: ['s1', 's2'],
       p_kinds: null,
       p_columns: null,
@@ -148,7 +148,7 @@ describe('fetchCoverage', () => {
     await fetchCoverage(client, {
       sampleIds: ['s1'], kinds: ['NOT_ANALYZED', 'MEASURED', 'MEASURED'], columns: ['b|2', 'a|1'], limit: 1000, offset: 2000,
     });
-    expect(rpc).toHaveBeenCalledWith('fetch_coverage_with_release_state', expect.objectContaining({
+    expect(rpc).toHaveBeenCalledWith('fetch_coverage_with_release_state_v2', expect.objectContaining({
       p_kinds: ['MEASURED', 'NOT_ANALYZED'], p_columns: ['a|1', 'b|2'], p_limit: 1000, p_offset: 2000,
     }));
   });

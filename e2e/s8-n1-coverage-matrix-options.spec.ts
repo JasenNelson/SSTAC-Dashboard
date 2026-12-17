@@ -48,10 +48,10 @@ async function stubRpcs(page: Page, stub: Stub) {
         return reply(route, 200, { rows: [MEASUREMENT_ROW], release_controlled_dras: [] });
       case 'fetch_measurements_for_samples':
         return reply(route, 200, [MEASUREMENT_ROW]);
-      case 'fetch_coverage_with_release_state': {
+      case 'fetch_coverage_with_release_state_v2': {
         stub.coverageCalls.push(args);
         if (stub.coverageAbsent) {
-          return reply(route, 404, { code: 'PGRST202', message: 'Could not find the function matrix_map.fetch_coverage_with_release_state in the schema cache' });
+          return reply(route, 404, { code: 'PGRST202', message: 'Could not find the function matrix_map.fetch_coverage_with_release_state_v2 in the schema cache' });
         }
         const kinds = (args.p_kinds as string[] | undefined) ?? [];
         const all = [wirePosition(), naPosition(), lessThanPosition()];

@@ -613,7 +613,7 @@ function coverageTotalsSignature(page: CoveragePayload): string {
 }
 
 /**
- * N1 coverage export: pages fetch_coverage_with_release_state (p_limit 1000) with the Coverage
+ * N1 coverage export: pages fetch_coverage_with_release_state_v2 (p_limit 1000) with the Coverage
  * view's own kinds/columns until filtered_total rows are collected. If filtered_total, the counts
  * by kind or the release caveat change between pages, or the pages do not add up to filtered_total,
  * the export is refused: there is never a partial file. Source positions are never measurements:
