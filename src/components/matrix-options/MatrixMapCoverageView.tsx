@@ -1,8 +1,9 @@
 'use client';
 
 // N1 coverage view (Matrix Options -> Interactive Map -> right panel, "Coverage" state).
-// Shows recorded SOURCE POSITIONS (measured / not analyzed / printed less-than), never as
-// measurements: no value column, no statistics, and a source NA never renders a number.
+// Shows recorded SOURCE POSITIONS (measured / not analyzed / printed less-than / printed token whose
+// meaning is not established), never as measurements: no value column, no statistics, and a source
+// NA never renders a number. A printed token is never counted or labelled as not analyzed.
 //
 // Plain ASCII only (code point <= 127).
 
@@ -12,6 +13,7 @@ import {
   COVERAGE_PAGE_SIZE,
   COVERAGE_MAX_SELECTED_IDS,
   COVERAGE_STATUS_LABEL,
+  analyteAxisOf,
   columnFilterValue,
   type CoverageKindCounts,
   type PositionKind,
@@ -36,7 +38,18 @@ const KIND_CHIPS: ReadonlyArray<{ label: string; kind: PositionKind | null }> = 
   { label: 'Measured', kind: 'MEASURED' },
   { label: 'Not analyzed', kind: 'NOT_ANALYZED' },
   { label: 'Printed less-than', kind: 'PRINTED_LESS_THAN' },
+  { label: 'Printed token', kind: 'PRINTED_UNINTERPRETED' },
 ];
+
+/** Total of every kind (a printed token is a recorded position, never dropped from the total). */
+export function coverageTotal(c: CoverageKindCounts): number {
+  return c.measured + c.not_analyzed + c.printed_less_than + c.printed_uninterpreted;
+}
+
+/** Appended only when present, so S8-only selections render exactly as before. */
+function uninterpretedPart(n: number): string {
+  return n > 0 ? `, ${n} printed ${n === 1 ? 'token' : 'tokens'} (meaning not established)` : '';
+}
 
 export const COVERAGE_EMPTY_TEXT = 'No recorded source positions for this selection.';
 export const COVERAGE_UNAVAILABLE_TEXT = 'Coverage records unavailable';
@@ -49,7 +62,7 @@ export const COVERAGE_EXPORT_NOTE =
   `The CSV exports the filtered records of up to ${MAX_EXPORT_SELECTED_SAMPLE_IDS} selected samples. A cell starting with '-', '=', '+', '@', a tab or a carriage return is prefixed with an apostrophe.`;
 
 export function coverageSummaryText(c: CoverageKindCounts): string {
-  return `Recorded source positions for this selection: ${c.measured} measured, ${c.not_analyzed} not analyzed (as printed in the source), ${c.printed_less_than} printed less-than. Only sources whose table positions were recorded appear here; for other sources a missing analyte is unknown. Source positions not yet loaded (pending or deferred) are not shown.`;
+  return `Recorded source positions for this selection: ${c.measured} measured, ${c.not_analyzed} not analyzed (as printed in the source), ${c.printed_less_than} printed less-than${uninterpretedPart(c.printed_uninterpreted)}. Only sources whose table positions were recorded appear here; for other sources a missing analyte is unknown. Source positions not yet loaded (pending or deferred) are not shown.`;
 }
 
 /** The "Printed / stored" cell text for one position. A NOT_ANALYZED position never shows a number. */
@@ -66,7 +79,15 @@ export function printedStoredText(row: SourcePositionRow): string {
   if (row.position_kind === 'PRINTED_LESS_THAN') {
     return `${row.printed_text}${row.printed_unit ? ` ${row.printed_unit}` : ''} (printed)`;
   }
+  if (row.position_kind === 'PRINTED_UNINTERPRETED') {
+    return `${row.printed_text}${row.printed_unit ? ` ${row.printed_unit}` : ''} (printed; meaning not established)`;
+  }
   return row.printed_text;
+}
+
+/** Facet group heading: unchanged for column-axis sources; names rows when a transposed table is present. */
+export function analyteFacetHeading(sourceAnalyteIds: readonly string[]): string {
+  return sourceAnalyteIds.some((id) => analyteAxisOf(id) === 'row') ? 'Analyte column or row' : 'Analyte column';
 }
 
 interface Props {
@@ -119,7 +140,7 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
   }
 
   const unfiltered = payload.counts_by_kind.unfiltered;
-  const unfilteredTotal = unfiltered.measured + unfiltered.not_analyzed + unfiltered.printed_less_than;
+  const unfilteredTotal = coverageTotal(unfiltered);
   const filtersActive = kinds.length > 0 || columns.length > 0;
   const pageCount = Math.max(1, Math.ceil(payload.filtered_total / COVERAGE_PAGE_SIZE));
   const currentPage = Math.min(page, pageCount - 1);
@@ -158,10 +179,12 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
         </div>
         {payload.column_facets.length > 0 && (
           <div>
-            <p className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">Analyte column</p>
+            <p className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              {analyteFacetHeading(payload.column_facets.map((f) => f.source_analyte_id))}
+            </p>
             <div
               role="group"
-              aria-label="Analyte columns"
+              aria-label="Analytes"
               className="max-h-32 overflow-y-auto rounded-md border border-slate-100 bg-white dark:border-slate-800 dark:bg-slate-950"
             >
               {payload.column_facets.map((facet) => {
@@ -208,7 +231,7 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
             <ul data-testid="matrix-map-coverage-per-dra" className="list-disc pl-4">
               {payload.counts_by_dra.map((dra) => (
                 <li key={dra.source_dra_id}>
-                  {titleByDra.get(dra.source_dra_id) ?? dra.source_dra_id}: {dra.measured} measured, {dra.not_analyzed} not analyzed, {dra.printed_less_than} printed less-than
+                  {titleByDra.get(dra.source_dra_id) ?? dra.source_dra_id}: {dra.measured} measured, {dra.not_analyzed} not analyzed, {dra.printed_less_than} printed less-than{uninterpretedPart(dra.printed_uninterpreted)}
                 </li>
               ))}
             </ul>

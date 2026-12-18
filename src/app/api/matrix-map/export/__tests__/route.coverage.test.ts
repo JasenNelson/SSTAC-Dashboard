@@ -44,7 +44,7 @@ function setup(coverage: (args: Record<string, unknown>, call: number) => unknow
   let call = 0;
   const rpcArgs: Array<Record<string, unknown>> = [];
   const rpc = vi.fn(async (name: string, args: Record<string, unknown>) => {
-    if (name !== 'fetch_coverage_with_release_state') return { data: null, error: { code: 'PGRST202', message: 'missing' } };
+    if (name !== 'fetch_coverage_with_release_state_v2') return { data: null, error: { code: 'PGRST202', message: 'missing' } };
     rpcArgs.push(args);
     return coverage(args, call++);
   });

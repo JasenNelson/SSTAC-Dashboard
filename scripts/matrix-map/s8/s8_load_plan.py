@@ -11,7 +11,10 @@ whose SHA256 binds the exact input digests, the mapped catalog rows and every pl
 Policy (owner-approved S8 ADMIN-ONLY STAGING path + Aquatic response, 2026-12-08):
   * dedicated private release-controlled DRA; never a shared/public DRA (6a.5, 6a.6);
   * members never see held S8 counts or ids: refused unless the live samples RPC suppression exists;
-  * A3 only: every station 'unlocated'; located stations deferred (A2a/T4 out of scope);
+  * A3 only: every station is INSERTED 'unlocated'; located stations deferred (A2a/T4 out of scope). A hash-pinned
+    Aquatic location correction (manifest.location_correction + the correction file) changes only the EXPECTED live
+    identity of the stations it binds (an approximate site centroid, written by the separately reviewed correction
+    write, never by this loader); a bound station absent from the database is refused;
   * N1 (coverage contract r14, 2026-12-13): every loaded position is one matrix_map.source_positions row.
     kind_of() decides MEASURED / NOT_ANALYZED / PRINTED_LESS_THAN / DEFERRED (event/station deferral
     first). NOT_ANALYZED is never a measurement: it is a position only with the interchange's
@@ -58,6 +61,14 @@ DEFERRED = "DEFERRED"
 # Aquatic refs carried in interchange approvals and mirrored (equal) in the manifest; null when absent.
 COVERAGE_REFS = ("d1_destination_ref", "na_record_permission_ref", "printed_threshold_representation_ref")
 NO_CATALOG_MAPPING = "NO_CATALOG_MAPPING"  # literal catalog_mapping_ref of a positions-only packet (14.1)
+# Aquatic location-evidence correction: the only accepted shape. The values come
+# from the hash-pinned file; nothing here is a literal list of stations or coordinates.
+LOCATION_CORRECTION_SCHEMA = "aquatic-s8-location-evidence-correction-v1"
+LOCATION_CORRECTION_VERDICT = "SUPPORTED_RETAINED_REGISTRY_SITE_CENTROID_BINDING"
+LOCATED_CENTROID = {"coordinate_state": "located", "coordinate_source": "bc_csr_centroid",
+                    "coordinate_quality_tier": "medium", "srid": 4326, "location_kind": "APPROXIMATE_SITE_CENTROID"}
+# Live sample columns that are NULL on an unlocated S8 station (checked when the snapshot carries them).
+UNLOCATED_NULL_FIELDS = ("coordinate_quality_tier", "source_site_id", "longitude", "latitude", "notes")
 POSITION_NOTE = {
     "MEASURED": BASIS_NOTE,
     "NOT_ANALYZED": "not analyzed as printed in the source; " + BASIS_NOTE,
@@ -261,6 +272,14 @@ def validate_manifest(m: dict) -> None:
             raise PlanError(f"manifest: {k} must be 64 lowercase hex (fresh read-only overlap rerun)")
     if not re.match(r"^[0-9a-f]{40}\Z", str(_req(m, "loader_git_sha", "manifest"))):
         raise PlanError("manifest: loader_git_sha must be a 40-char lowercase commit id")
+    # Optional: a hash-pinned Aquatic location-evidence correction (validated against the file in build_plan).
+    if "location_correction" in m:
+        lc = m["location_correction"]
+        if (not isinstance(lc, dict) or set(lc) != {"sha256", "ref"} or not HEX64.match(str(lc.get("sha256")))
+                or not isinstance(lc.get("ref"), str) or not lc["ref"].strip()):
+            raise PlanError("manifest: location_correction must be {sha256: 64 lowercase hex, ref: non-blank string}")
+        if dra.get("site_id") is None:
+            raise PlanError("manifest: a location_correction requires dra.site_id (the corrected site)")
 
 
 def validate_export(e: dict) -> None:
@@ -603,6 +622,74 @@ def display_binding_keys(export: dict, manifest: dict) -> list[str]:
                    if b.get("display_only") is True and kinds.get(o, ("DEFERRED",))[0] != "DEFERRED"})
 
 
+def _finite_float(v: Any) -> bool:
+    return isinstance(v, float) and v == v and v not in (float("inf"), float("-inf"))
+
+
+def location_expectations(export: dict, manifest: dict, correction_raw: "bytes | None") -> dict[str, dict]:
+    """The expected live identity of every station the manifest's hash-pinned location correction binds, keyed by the
+    stored source_station_key. {} when the manifest pins none (then a correction file is refused). Offline; refuses on
+    any mismatch between the pin, the file, the interchange and the manifest. The values come only from the file."""
+    pin = manifest.get("location_correction")
+    if pin is None:
+        if correction_raw is not None:
+            raise PlanError("a location correction file was given but the manifest does not pin one (location_correction)")
+        return {}
+    if correction_raw is None:
+        raise PlanError("the manifest pins a location correction: its file is required (--location-correction)")
+    if sha256_bytes(correction_raw) != pin["sha256"]:
+        raise PlanError("location correction file does not match manifest.location_correction.sha256")
+    doc = loads_strict(correction_raw)
+    if not isinstance(doc, dict):
+        raise PlanError("location correction: not a JSON object")
+    dra = doc.get("dra") or {}
+    site = dra.get("site_id")
+    ns = export["source_document"]["sha256"]
+    if (doc.get("schema") != LOCATION_CORRECTION_SCHEMA or doc.get("reference") != pin["ref"]
+            or doc.get("verdict") != LOCATION_CORRECTION_VERDICT):
+        raise PlanError("location correction: schema / reference / verdict is not the pinned Aquatic correction")
+    if (dra.get("id") != manifest["dra"]["id"] or dra.get("evidence_supported") is not True or not _is_int(site)
+            or site < 1 or str(site) != str(manifest["dra"]["site_id"])):
+        raise PlanError("location correction: dra.id / evidence_supported / site_id does not match the manifest DRA")
+    if (doc.get("source_document") or {}).get("sha256") != ns:
+        raise PlanError("location correction: source_document.sha256 is not the interchange's source document")
+    binds = doc.get("station_bindings")
+    if not isinstance(binds, list) or not binds or doc.get("station_count") != len(binds):
+        raise PlanError("location correction: station_bindings must be a non-empty list of station_count entries")
+    stations = {s["station_key"]: s for s in export["stations"]}
+    events = {e["event_key"]: e for e in export["events"]}
+    out: dict[str, dict] = {}
+    for b in binds:
+        if not isinstance(b, dict):
+            raise PlanError("location correction: a station binding is not an object")
+        sk = b.get("station_key")
+        ctx = f"location correction binding {_short(str(sk))}"
+        st, ev = stations.get(sk), events.get(b.get("event_key"))
+        if st is None or f"{ns}:{sk}" in out:
+            raise PlanError(f"{ctx}: station absent from the interchange or bound twice")
+        if (b.get("station_label") != st["station_label"] or ev is None or ev["station_key"] != sk
+                or b.get("sample_label") != ev["sample_label"]):
+            raise PlanError(f"{ctx}: station label / event / sample label differ from the interchange")
+        if st["location"]["state"] != "unlocated":
+            # The correction overlays a sealed A3 (unlocated) interchange station; it never authenticates an
+            # interchange-located (A2a, deferred) station.
+            raise PlanError(f"{ctx}: the interchange station is not 'unlocated'")
+        coords = b.get("coordinates")
+        if (not isinstance(coords, list) or len(coords) != 2 or not all(_finite_float(c) for c in coords)
+                or not (-180 <= coords[0] <= 180 and -90 <= coords[1] <= 90)
+                or b.get("geometry_wkt") != f"POINT({coords[0]!r} {coords[1]!r})"):
+            raise PlanError(f"{ctx}: coordinates / geometry_wkt are not one finite longitude-latitude point")
+        if any(b.get(k) != v for k, v in LOCATED_CENTROID.items()) or b.get("source_site_id") != site:
+            raise PlanError(f"{ctx}: not a located, medium-tier bc_csr_centroid binding (SRID 4326) at the DRA site")
+        note = b.get("provenance_note")
+        if not isinstance(note, str) or not note.strip():
+            raise PlanError(f"{ctx}: provenance_note must be a non-blank string")
+        out[f"{ns}:{sk}"] = {"coordinate_state": "located", "coordinate_source": "bc_csr_centroid",
+                             "coordinate_quality_tier": "medium", "source_site_id": site,
+                             "longitude": coords[0], "latitude": coords[1], "notes": note}
+    return out
+
+
 def event_identity(namespace: str, ev: dict) -> str:
     """Stored source_event_key: source document + exact sample/lab/date/depth identity (Aquatic Q1).
     Never merges events by station label alone."""
@@ -794,7 +881,8 @@ def _place_position(plan: Plan, snap: Snapshot, row: dict, ev_key: str, used_eve
                     "(stale coverage; reviewed correction required)")
 
 
-def build_plan(export: dict, export_sha256: str, manifest: dict, snap: Snapshot) -> Plan:
+def build_plan(export: dict, export_sha256: str, manifest: dict, snap: Snapshot,
+               location_correction_raw: "bytes | None" = None) -> Plan:
     validate_manifest(manifest)
     validate_export(export)
     if manifest["export_sha256"] != export_sha256:
@@ -803,6 +891,7 @@ def build_plan(export: dict, export_sha256: str, manifest: dict, snap: Snapshot)
         raise PlanError("the live fetch_samples_with_hidden_summary does not suppress release-controlled DRAs "
                         "from the member hidden summary; apply the reviewed suppression before any load")
     validate_bindings(export, manifest)
+    located = location_expectations(export, manifest, location_correction_raw)  # {} without a pinned correction
     ap = export["approvals"]
     if ap["load_permission"] is not True:
         raise PlanError("the interchange does not grant load permission (approvals.load_permission)")
@@ -830,6 +919,8 @@ def build_plan(export: dict, export_sha256: str, manifest: dict, snap: Snapshot)
               "aquatic_response_sha256": manifest["aquatic_response_sha256"],
               "overlap_candidate_list_sha256": manifest["overlap_candidate_list_sha256"]}
     inputs.update({k: ap.get(k) for k in COVERAGE_REFS})  # null when absent
+    if "location_correction" in manifest:  # only when pinned: plans without a correction hash exactly as before
+        inputs["location_correction_sha256"] = manifest["location_correction"]["sha256"]
     plan = Plan(operation_key=manifest["operation_key"], namespace=ns, dra=manifest["dra"], create_dra=create,
                 inputs=inputs, substances={k: snap.substance_rows.get(k) for k in catalog_keys})
 
@@ -945,6 +1036,7 @@ def build_plan(export: dict, export_sha256: str, manifest: dict, snap: Snapshot)
         key = f"{ns}:{sk}"
         st = stations[sk]
         live_st = snap.existing_station_keys.get(key)
+        corrected = located.get(key)
         if live_st is not None:
             expected = {"station_id": st["station_label"], "display_name": st["station_label"],
                         "source_dra_id": manifest["dra"]["id"],
@@ -952,13 +1044,24 @@ def build_plan(export: dict, export_sha256: str, manifest: dict, snap: Snapshot)
                         "classification": CLASSIFICATION[0], "classification_source": CLASSIFICATION[1],
                         "classification_rationale": CLASSIFICATION[2], "classification_confidence": CLASSIFICATION[3],
                         "bnrrm_station_id": None, "public": False}
+            expected.update({k: None for k in UNLOCATED_NULL_FIELDS})
+            required = ["station_id", "display_name", "source_dra_id", "coordinate_state"]
+            if corrected is not None:
+                # The hash-pinned correction's state, written only by the reviewed correction write; every corrected
+                # field must be present in the snapshot (never matched by omission).
+                expected.update(corrected)
+                required += sorted(corrected)
             diff = sorted(k for k, v in expected.items() if k in live_st and live_st[k] != v)
-            missing = sorted(k for k in ("station_id", "display_name", "source_dra_id", "coordinate_state")
-                             if k not in live_st)
+            missing = sorted(k for k in required if k not in live_st)
             if diff or missing:
+                hint = (" (the manifest pins the location correction: the live row is not in the corrected state; the "
+                        "correction write is its only writer)" if corrected is not None else "")
                 raise PlanError(f"station key {key} exists with different identity {diff or missing}; "
-                                "reviewed correction required")
+                                f"reviewed correction required{hint}")
             continue
+        if corrected is not None:
+            raise PlanError(f"station key {key} is bound by the location correction but absent from the database; the "
+                            "loader never writes the corrected state (the correction write is its only writer)")
         plan.samples.append({
             "source_station_key": key, "station_id": st["station_label"], "display_name": st["station_label"],
             "coordinate_state": "unlocated", "coordinate_source": "not_located",

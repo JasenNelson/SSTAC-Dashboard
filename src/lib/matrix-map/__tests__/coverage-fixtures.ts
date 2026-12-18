@@ -72,8 +72,9 @@ export function lessThanPosition(over: Record<string, unknown> = {}) {
   });
 }
 
-export function counts(measured = 0, not_analyzed = 0, printed_less_than = 0) {
-  return { measured, not_analyzed, printed_less_than };
+/** A V2 count object (four keys; printed_uninterpreted defaults to 0, so S8-only fixtures keep their meaning). */
+export function counts(measured = 0, not_analyzed = 0, printed_less_than = 0, printed_uninterpreted = 0) {
+  return { measured, not_analyzed, printed_less_than, printed_uninterpreted };
 }
 
 export function wirePayload(over: Record<string, unknown> = {}): Record<string, unknown> {
@@ -109,4 +110,70 @@ export function wirePayload(over: Record<string, unknown> = {}): Record<string, 
     ],
     ...over,
   };
+}
+
+// Retained-cohort generalization (RPC V2): synthetic printed-token and row-axis fixtures.
+export const TABLE_R = 'd'.repeat(64) + ':p2:t' + '1'.repeat(16);
+export const OCC_PREFIX_R = 'e'.repeat(64) + ':';
+
+export function uninterpretedPosition(over: Record<string, unknown> = {}) {
+  return wirePosition({
+    position_kind: 'PRINTED_UNINTERPRETED',
+    source_occurrence_id: OCC_PREFIX_R + 'OCC-PU',
+    source_table_id: TABLE_R,
+    source_table_label: 'Synthetic transposed table',
+    source_analyte_id: 'row:8',
+    printed_analyte: 'Analyte Four',
+    substance_key: null,
+    substance_display_name: null,
+    printed_text: '--',
+    printed_threshold: null,
+    printed_unit: null,
+    stored_measurement_value: null,
+    stored_measurement_unit: null,
+    stored_measurement_censored: null,
+    source_dra_id: 'dra-syn-r',
+    source_dra_title: 'Synthetic Retained DRA',
+    ...over,
+  });
+}
+
+export const counts4 = counts;
+
+/** V2 payload: every count object carries printed_uninterpreted; one row-axis facet and one printed token. */
+export function wirePayloadV2(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return wirePayload({
+    positions: [wirePosition(), naPosition(), lessThanPosition(), uninterpretedPosition()],
+    filtered_total: 4,
+    counts_by_kind: { filtered: counts4(1, 1, 1, 1), unfiltered: counts4(1, 1, 1, 1) },
+    counts_by_dra: [
+      { source_dra_id: 'dra-syn-1', ...counts4(1, 1, 1, 0) },
+      { source_dra_id: 'dra-syn-r', ...counts4(0, 0, 0, 1) },
+    ],
+    column_facets: [
+      {
+        column_key: `${TABLE_A}|s8:col:3`,
+        source_table_id: TABLE_A,
+        source_analyte_id: 's8:col:3',
+        printed_label: 'Analyte One',
+        source_table_label: 'Synthetic table 1',
+        bound_catalog_names: ['Analyte One (catalog)'],
+        ...counts4(1, 0, 0, 0),
+      },
+      {
+        column_key: `${TABLE_R}|row:8`,
+        source_table_id: TABLE_R,
+        source_analyte_id: 'row:8',
+        printed_label: 'Analyte Four',
+        source_table_label: 'Synthetic transposed table',
+        bound_catalog_names: [],
+        ...counts4(0, 0, 0, 1),
+      },
+    ],
+    release_controlled_dras: [
+      { dra_id: 'dra-syn-1', statistics_mode: 'S3', release_caveat: 'Synthetic caveat', on_hold: true },
+      { dra_id: 'dra-syn-r', statistics_mode: 'S3', release_caveat: 'Synthetic retained caveat', on_hold: true },
+    ],
+    ...over,
+  });
 }

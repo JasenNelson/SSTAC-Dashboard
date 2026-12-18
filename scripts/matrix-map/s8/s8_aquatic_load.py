@@ -34,6 +34,12 @@ the snapshot read (under the locks in apply). Dry-run and apply output a "prefli
 server_version_num, n1_pin_check MATCH and the pinned object counts): the first dry-run after the migration
 is the recorded, read-only live pin verification.
 
+Location correction: a manifest may pin an Aquatic location-evidence
+correction (manifest.location_correction {sha256, ref}); then --location-correction <file> is required, is hash-bound
+and validated offline before any database read, and the stations it binds are expected in the corrected (located,
+approximate site-centroid) state. The loader never writes that state: it inserts stations 'unlocated' only and refuses
+a bound station that is absent. Without the pin a correction file is refused.
+
 Apply is a Supabase/provider write: it requires the CLAUDE.md rule-2 gate (exact plan bytes +
 SHA256, /codex-review GREEN, explicit owner approval of that exact write). Credentials come only
 from the DATABASE_URL environment variable (or --dsn for a LOCAL replica); they are never printed.
@@ -52,7 +58,7 @@ from decimal import Decimal
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from s8_load_plan import (  # noqa: E402
-    COVERAGE_REFS, KINDS, Plan, PlanError, Snapshot, build_plan, canonical_json, kind_of,
+    COVERAGE_REFS, KINDS, Plan, PlanError, Snapshot, build_plan, canonical_json, kind_of, location_expectations,
     loads_strict, sha256_bytes, unbound_mapped_occurrences, unused_bindings, validate_bindings, validate_export,
     validate_manifest)
 
@@ -288,13 +294,16 @@ def read_snapshot(cur, manifest: dict, ns: str, lock: bool = False) -> Snapshot:
         substances[key] = sid
         substance_rows[key] = {"id": sid, "key": key, "display_name": name, "cas_number": cas,
                                "aliases": aliases, "contaminant_class": cls}
+    # Location columns too: an unlocated station must have them NULL, a station bound by a pinned location correction
+    # must carry exactly the corrected values (s8_load_plan.location_expectations).
     cur.execute("""SELECT source_station_key, station_id, display_name, source_dra_id::text, coordinate_state,
                           coordinate_source, classification, classification_source, classification_rationale,
-                          classification_confidence, bnrrm_station_id, public
+                          classification_confidence, bnrrm_station_id, public, coordinate_quality_tier,
+                          source_site_id, longitude, latitude, notes
                    FROM matrix_map.samples WHERE source_station_key LIKE %s""", (prefix,))
     scols = ["station_id", "display_name", "source_dra_id", "coordinate_state", "coordinate_source", "classification",
              "classification_source", "classification_rationale", "classification_confidence", "bnrrm_station_id",
-             "public"]
+             "public", "coordinate_quality_tier", "source_site_id", "longitude", "latitude", "notes"]
     stations = {row[0]: dict(zip(scols, row[1:])) for row in cur.fetchall()}
     cur.execute("""SELECT e.source_event_key, e.event_date::text, e.depth_min_m, e.depth_max_m, s.source_station_key
                    FROM matrix_map.sample_events e JOIN matrix_map.samples s ON s.id = e.sample_id
@@ -469,6 +478,8 @@ def apply_plan(cur, plan: Plan, manifest: dict, export_sha256: str, snapshot: Sn
                                      "updated_to_measured": counts["positions_update"],
                                      "matched": counts["positions_matched"]},
                "dra_id": dra["id"], "dra_content_sha256": content, "preflight": preflight}
+    if "location_correction" in manifest:  # only when pinned: the audit shape of other loads is unchanged
+        summary["location_correction_sha256"] = manifest["location_correction"]["sha256"]
     cur.execute("""INSERT INTO matrix_map.service_role_audit (rpc_name, invoked_by_role, args_summary, affected_rows, notes)
                    VALUES (%s, current_user, %s::jsonb, %s, 'S8 admin-only staging load (R2)')""",
                 (RPC_NAME, json.dumps(summary, sort_keys=True), affected))
@@ -477,11 +488,14 @@ def apply_plan(cur, plan: Plan, manifest: dict, export_sha256: str, snapshot: Sn
 
 
 def run(conn, export: dict, export_sha256: str, manifest: dict, *, apply: bool = False,
-        approved_plan_sha256: str | None = None, overlap_recheck_raw: bytes | None = None) -> dict:
+        approved_plan_sha256: str | None = None, overlap_recheck_raw: bytes | None = None,
+        location_correction_raw: bytes | None = None) -> dict:
     verify_code_identity(manifest["loader_git_sha"])  # reviewed-code pin, before any database read
     if overlap_recheck_raw is None:
         raise PlanError("the pinned overlap re-check file is required for dry-run and apply")
     recheck = load_overlap_recheck(overlap_recheck_raw, manifest)  # before any database read
+    location_expectations(export, manifest, location_correction_raw)  # the pinned correction file, before any read
+    lc = location_correction_raw
     if conn.autocommit:  # one transaction per operation, and the re-check savepoint needs a transaction block
         raise PlanError("the loader needs a transactional connection (autocommit off); nothing read or written")
     ns = export["source_document"]["sha256"]
@@ -493,7 +507,7 @@ def run(conn, export: dict, export_sha256: str, manifest: dict, *, apply: bool =
                 preflight = verify_n1_objects(cur)  # P3-3: pins before the overlap re-check and any planning read
                 overlap_recheck(cur, recheck, manifest)
                 snap = read_snapshot(cur, manifest, ns)
-                plan = build_plan(export, export_sha256, manifest, snap)
+                plan = build_plan(export, export_sha256, manifest, snap, location_correction_raw=lc)
         finally:
             conn.rollback()
             conn.set_session(readonly=False)
@@ -524,7 +538,7 @@ def run(conn, export: dict, export_sha256: str, manifest: dict, *, apply: bool =
             cur.execute("SELECT 1 FROM matrix_map.dras WHERE id = %s FOR UPDATE", (manifest["dra"]["id"],))
             ovl = overlap_recheck(cur, recheck, manifest)  # under the locks, before any insert
             snap = read_snapshot(cur, manifest, ns, lock=True)
-            plan = build_plan(export, export_sha256, manifest, snap)
+            plan = build_plan(export, export_sha256, manifest, snap, location_correction_raw=lc)
             if plan.sha256() != approved_plan_sha256:
                 raise PlanError(f"live plan {plan.sha256()} != approved {approved_plan_sha256}; nothing written")
             summary = apply_plan(cur, plan, manifest, export_sha256, snap, overlap_substantive_sha256=ovl,
@@ -538,7 +552,8 @@ def run(conn, export: dict, export_sha256: str, manifest: dict, *, apply: bool =
     try:
         conn.set_session(readonly=True)
         with conn.cursor() as cur:
-            after = build_plan(export, export_sha256, manifest, read_snapshot(cur, manifest, ns))
+            after = build_plan(export, export_sha256, manifest, read_snapshot(cur, manifest, ns),
+                               location_correction_raw=lc)
             cur.execute("SELECT matrix_map.dra_release_content_sha256(%s)", (manifest["dra"]["id"],))
             content_after = cur.fetchone()[0]
     except Exception as exc:
@@ -615,6 +630,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--plan-out", type=pathlib.Path)
     ap.add_argument("--overlap-recheck", type=pathlib.Path,
                     help="overlap re-check query file pinned by manifest.overlap_recheck_sha256 (dry-run/apply)")
+    ap.add_argument("--location-correction", type=pathlib.Path,
+                    help="Aquatic location-correction file pinned by manifest.location_correction.sha256 (required "
+                         "when the manifest pins one; refused otherwise)")
     args = ap.parse_args(argv)
 
     raw = args.export.read_bytes()
@@ -624,6 +642,8 @@ def main(argv: list[str] | None = None) -> int:
     validate_manifest(manifest)
     validate_export(export)
     validate_bindings(export, manifest)
+    lc_raw = args.location_correction.read_bytes() if args.location_correction is not None else None
+    located = location_expectations(export, manifest, lc_raw)  # offline: pin, file, interchange, manifest
     if args.apply and args.mode == "validate":
         print("--apply cannot be combined with --mode validate", file=sys.stderr)
         return 2
@@ -636,7 +656,8 @@ def main(argv: list[str] | None = None) -> int:
             kinds[k] = kinds.get(k, 0) + 1
         print(json.dumps({"mode": "validate", "export_sha256": export_sha, "export_sha_matches_manifest": ok,
                           "unbound_mapped_occurrences": len(unbound), "kinds": dict(sorted(kinds.items())),
-                          "unused_bindings": len(unused_bindings(export, manifest))}))
+                          "unused_bindings": len(unused_bindings(export, manifest)),
+                          "location_correction_bound_stations": len(located)}))
         return 0 if ok and not unbound else 2
     verify_code_identity(manifest["loader_git_sha"])  # before reading any credential or database
     if args.overlap_recheck is None:
@@ -652,7 +673,7 @@ def main(argv: list[str] | None = None) -> int:
     conn = psycopg2.connect(dsn)
     try:
         out = run(conn, export, export_sha, manifest, apply=args.apply, approved_plan_sha256=args.approved_plan_sha256,
-                  overlap_recheck_raw=recheck_raw)
+                  overlap_recheck_raw=recheck_raw, location_correction_raw=lc_raw)
     finally:
         conn.close()
     if args.plan_out and "plan" in out:

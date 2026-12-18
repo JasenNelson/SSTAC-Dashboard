@@ -1,0 +1,35 @@
+{
+  "dra": {
+    "evidence_supported": true,
+    "id": "00000000-0000-4000-8000-0000000000d8",
+    "site_id": 5
+  },
+  "id": "SYN-LOC-1",
+  "reference": "SYN-LOC-1:BINDING",
+  "schema": "aquatic-s8-location-evidence-correction-v1",
+  "source_document": {
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "station_bindings": [
+    {
+      "coordinate_quality_tier": "medium",
+      "coordinate_source": "bc_csr_centroid",
+      "coordinate_state": "located",
+      "coordinates": [
+        -100.0,
+        45.0
+      ],
+      "event_key": "EV-2",
+      "geometry_wkt": "POINT(-100.0 45.0)",
+      "location_kind": "APPROXIMATE_SITE_CENTROID",
+      "provenance_note": "Synthetic registry site centroid; not a surveyed station location.",
+      "sample_label": "S-2",
+      "source_site_id": 5,
+      "srid": 4326,
+      "station_key": "ST-2",
+      "station_label": "Synthetic station 2"
+    }
+  ],
+  "station_count": 1,
+  "verdict": "SUPPORTED_RETAINED_REGISTRY_SITE_CENTROID_BINDING"
+}

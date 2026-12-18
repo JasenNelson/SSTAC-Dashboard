@@ -1,0 +1,37 @@
+{
+  "aquatic_response_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "bound_semantics": {
+    "detection_limit_established": false,
+    "load_bounds_authorized": false,
+    "ref": null
+  },
+  "catalog_mapping_ref": "SYN-CAT-1",
+  "dra": {
+    "citation": "Synthetic citation",
+    "consumer_hold_ref": "SYN-HOLD-1",
+    "id": "00000000-0000-4000-8000-0000000000d8",
+    "release_caveat": "Basis, method and fraction not established in retained S8 evidence.",
+    "release_control_ref": "SYN-RC-1",
+    "site_id": "5",
+    "title": "Synthetic intake cohort"
+  },
+  "export_sha256": "259156d4508fb985adf6f717eeec05b3d9c16376c032bc15b452d4ff88c78eda",
+  "loader_git_sha": "0000000000000000000000000000000000000000",
+  "occurrence_bindings": {},
+  "operation_key": "SYN-INTAKE-OP-1",
+  "overlap_candidate_list_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+  "overlap_disposition_ref": "SYN-OVL-1",
+  "overlap_fresh_snapshot_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+  "overlap_recheck_sha256": "7777777777777777777777777777777777777777777777777777777777777777",
+  "overlap_substantive_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "schema": "s8-load-manifest/v2",
+  "staging_disposition": {
+    "audience": "admin_staging",
+    "member_hidden_metadata": "DENIED_MUST_SUPPRESS_BEFORE_LOAD",
+    "ref": "SYN-STAGE-1",
+    "statistics_mode": "S3"
+  },
+  "substance_map": {
+    "AN-A": "synthetic_a"
+  }
+}

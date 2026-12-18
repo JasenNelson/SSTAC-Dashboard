@@ -54,7 +54,7 @@ let coverageCalls: Array<Record<string, unknown>>;
 
 function wireRpc(measurements: unknown[] = [measurementRow()]) {
   rpcMock.mockImplementation(async (fn: string, args: Record<string, unknown>) => {
-    if (fn === 'fetch_coverage_with_release_state') {
+    if (fn === 'fetch_coverage_with_release_state_v2') {
       coverageCalls.push(args);
       return coverageReply(args);
     }
@@ -361,7 +361,7 @@ describe('N1 coverage in the right panel', () => {
     const view = await openCoverage();
     const boxes = within(view).getAllByRole('checkbox');
     expect(boxes).toHaveLength(2);
-    const list = within(within(view).getByRole('group', { name: 'Analyte columns' }));
+    const list = within(within(view).getByRole('group', { name: 'Analytes' }));
     expect(list.getByText('Analyte One [bound records: Analyte One (catalog)]')).toBeInTheDocument();
     expect(list.getByText('Analyte Two')).toBeInTheDocument();
     expect(within(view).queryByRole('listbox')).toBeNull();
