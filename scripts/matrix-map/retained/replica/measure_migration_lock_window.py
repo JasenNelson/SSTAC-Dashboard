@@ -1,6 +1,6 @@
 """Measures the lock window of 20261217120000_matrix_map_retained_cohort_generalization.sql at 10x production scale.
 
-Local disposable Docker replica only (PGDATA on tmpfs, retained-g1-<uuid8>, docker stop), live-like applier
+Local disposable Docker replica only (PGDATA on tmpfs, retained-g1-<uuid8>, docker rm -f -v), live-like applier
 (postgres NOSUPERUSER BYPASSRLS), built with the helpers of test_retained_generalization_replica.py. Never connects
 to a hosted database. Synthetic data only.
 

@@ -219,12 +219,14 @@ def run_old_loader(e: dict, m: dict, user: str = "postgres", password: str = rep
 
 def setUpModule() -> None:  # noqa: N802
     lo.verify_code_identity = lambda _sha: None  # synthetic manifests pin no commit; unit-tested elsewhere
-    rep.REPLICA.start()
     try:
+        rep.REPLICA.start()
         _setup()
     except BaseException:
-        rep.REPLICA.stop()
-        lo.verify_code_identity = _SAVED_IDENTITY
+        try:
+            rep.REPLICA.stop()
+        finally:
+            lo.verify_code_identity = _SAVED_IDENTITY
         raise
 
 
