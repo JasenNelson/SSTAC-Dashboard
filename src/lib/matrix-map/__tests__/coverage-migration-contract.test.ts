@@ -1,4 +1,5 @@
-// N1 coverage: static contract between the client and the migration that defines the RPC.
+// N1 coverage: static contract between the client and the migration that defines the RPC the client
+// calls (since the retained-cohort generalization: the V2 RPC, migration 20261217120000).
 // Reads the migration file (read-only) and checks the RPC parameter names the client sends and the
 // 28 source-position keys the normaliser expects. PostgREST answers PGRST202 for BOTH a missing
 // function and a renamed parameter, which the client treats as "absent" (feature hidden), so a
@@ -10,7 +11,7 @@ import { describe, expect, it } from 'vitest';
 import { COVERAGE_RPC_NAME, POSITION_FIELDS, fetchCoverage } from '../coverage';
 
 const MIGRATION = path.resolve(
-  process.cwd(), 'supabase', 'migrations', '20261214120000_matrix_map_s8_source_positions.sql',
+  process.cwd(), 'supabase', 'migrations', '20261217120000_matrix_map_retained_cohort_generalization.sql',
 );
 const present = fs.existsSync(MIGRATION);
 if (!present) {
@@ -22,7 +23,7 @@ describe.skipIf(!present)('coverage RPC wire contract vs the migration (static)'
 
   it('the client calls the RPC the migration defines, with exactly its parameter names', async () => {
     const header = new RegExp(
-      `CREATE OR REPLACE FUNCTION matrix_map\\.${COVERAGE_RPC_NAME}\\(([^)]*)\\)`, 'i',
+      `CREATE (?:OR REPLACE )?FUNCTION matrix_map\\.${COVERAGE_RPC_NAME}\\(([^)]*)\\)`, 'i',
     ).exec(sql);
     expect(header, 'CREATE FUNCTION header not found').not.toBeNull();
     const params = header![1]
@@ -53,7 +54,14 @@ describe.skipIf(!present)('coverage RPC wire contract vs the migration (static)'
     expect(start).toBeGreaterThan(-1);
     expect(end).toBeGreaterThan(start);
     const block = sql.slice(start, end);
-    const keys = [...block.matchAll(/'([a-z_0-9]+)',\s+pg\./g)].map((m) => m[1]);
+    // Every top-level key of the per-position jsonb_build_object, whatever its value expression, so an extra
+    // key (e.g. 'new_key', NULL) that the strict client normaliser would reject cannot pass unnoticed.
+    const objOpen = block.indexOf('jsonb_build_object(');
+    const objClose = block.indexOf(') ORDER BY', objOpen);
+    expect(objOpen).toBeGreaterThan(-1);
+    expect(objClose).toBeGreaterThan(objOpen);
+    const inner = block.slice(objOpen + 'jsonb_build_object('.length, objClose);
+    const keys = [...inner.matchAll(/'([^']*)'\s*,/g)].map((m) => m[1]);
     expect(keys).toHaveLength(28);
     expect(POSITION_FIELDS).toHaveLength(28);
     expect(keys).toEqual([...POSITION_FIELDS]);
