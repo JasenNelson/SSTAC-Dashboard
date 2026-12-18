@@ -27,16 +27,39 @@ class RewriteTests(unittest.TestCase):
         self.assertEqual(out[-1], RUN[-1])
         self.assertNotEqual(tmpfs.rewrite(RUN)[out.index("--name") + 1], name)   # a fresh name per run
 
-    def test_rm_f_becomes_stop_of_the_current_name(self):
+    def test_rm_becomes_rm_f_v_of_the_current_name(self):
         out = tmpfs.rewrite(RUN)
         name = out[out.index("--name") + 1]
-        self.assertEqual(tmpfs.rewrite(["rm", "-f", "s8-release-control-replica-0000abcd"]), ["stop", name])
+        self.assertEqual(tmpfs.rewrite(["rm", "-f", "s8-release-control-replica-0000abcd"]), ["rm", "-f", "-v", name])
         self.assertEqual(tmpfs.rewrite(["port", "s8-release-control-replica-0000abcd", "5432/tcp"]),
                          ["port", name, "5432/tcp"])
-        self.assertNotIn("rm", tmpfs.rewrite(["rm", "-f", "other"]))
+        self.assertEqual(tmpfs.rewrite(["rm", "-f", "other"]), ["rm", "-f", "-v", "other"])
 
     def test_unrelated_commands_unchanged(self):
         self.assertEqual(tmpfs.rewrite(["volume", "ls", "-q"]), ["volume", "ls", "-q"])
+
+    def test_harness_named_volume_is_replaced_by_tmpfs(self):
+        run = RUN[:5] + ["--label", "com.sstac.replica.run=s8-release-control-replica-0000abcd", "--mount",
+                         "type=volume,source=s8-release-control-replica-0000abcd-pgdata,target=/var/lib/postgresql/data"
+                         ] + RUN[5:]
+        out = tmpfs.rewrite(run)
+        self.assertEqual(out[:3], ["run", "--tmpfs", "/var/lib/postgresql/data:rw"])
+        self.assertNotIn("--mount", out)
+        self.assertFalse(any("pgdata" in x for x in out))
+        self.assertIn("com.sstac.replica.run=s8-release-control-replica-0000abcd", out)   # labels kept
+        harness_create = ["volume", "create", "--label", "com.sstac.replica.run=s8-x", "s8-x-pgdata-0123abcd"]
+        self.assertIsNone(tmpfs.rewrite(harness_create))
+        other = ["volume", "create", "--label", "x=y", "some-other-volume"]
+        self.assertEqual(tmpfs.rewrite(other), other)  # only the harness PGDATA volume is skipped
+        self.assertEqual(tmpfs.rewrite(["volume", "create", "s8-x-pgdata-0123abcd"]),
+                         ["volume", "create", "s8-x-pgdata-0123abcd"])  # no harness run label: not skipped
+        self.assertEqual(tmpfs.rewrite(["volume", "rm", "s8-x-pgdata"]), ["volume", "rm", "s8-x-pgdata"])
+
+    def test_rm_f_v_keeps_rm_f_v_of_the_current_name(self):
+        out = tmpfs.rewrite(RUN)
+        name = out[out.index("--name") + 1]
+        self.assertEqual(tmpfs.rewrite(["rm", "-f", "-v", "s8-release-control-replica-0000abcd"]),
+                         ["rm", "-f", "-v", name])
 
 
 class ChecksOnlyTests(unittest.TestCase):

@@ -38,64 +38,249 @@ PASSWORD = "local-replica-only"
 # if a suite runs longer than S8_REPLICA_WATCHDOG_S seconds; atexit removes it on any normal exit.
 SESSION_OPTIONS = "-c statement_timeout=300s -c lock_timeout=60s"
 WATCHDOG_SECONDS = int(os.environ.get("S8_REPLICA_WATCHDOG_S") or 1800)
+# Volume custody: the image declares VOLUME /var/lib/postgresql/data, so a plain `docker run` creates an anonymous
+# volume that `docker rm -f` (without -v) leaves behind (reproduced 2026-12-18). Each start() therefore creates ONE
+# named PGDATA volume and the container, both labelled with the lane, the run (container name) and a fresh random
+# NONCE. Cleanup removes only resources carrying one of this instance's nonces (found by label filter, never by name
+# alone), then asserts that none remain; a failed Docker query counts as residue. Never prune.
+DATA_DIR = "/var/lib/postgresql/data"
+LANE_LABEL = "com.sstac.replica.lane"
+LANE = "matrix-map-s8-replica"
+RUN_LABEL = "com.sstac.replica.run"
+NONCE_LABEL = "com.sstac.replica.nonce"
+DOCKER_CALL_TIMEOUT = 180  # seconds; bounds every docker CLI call so no lock is held forever
+IMAGE_PULL_TIMEOUT = 1800  # seconds; a first-time pull runs before the watchdog and outside the custody lock
+LATE_CREATE_GRACE_SECONDS = 5  # second sweep for a create the daemon may complete after its CLI call timed out
+CLEANUP_BUDGET_SECONDS = 120  # wall-clock bound for one cleanup (every docker call inside shares it)
+
 
 ADMIN = str(uuid.UUID(int=1))
 ADMIN2 = str(uuid.UUID(int=2))
 MEMBER = str(uuid.UUID(int=3))
 
 
-def _docker(*args: str, check: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(["docker", *args], capture_output=True, text=True, check=check)
+def _docker(*args: str, check: bool = True, timeout: float | None = DOCKER_CALL_TIMEOUT) -> subprocess.CompletedProcess:
+    return subprocess.run(["docker", *args], capture_output=True, text=True, check=check, timeout=timeout)
+
+
+class ReplicaResidueError(RuntimeError):
+    """Raised when a replica run's container or volume is still present (or cannot be checked) after cleanup."""
 
 
 class Replica:
-    """One disposable container. `superuser` is the bootstrap superuser (POSTGRES_USER); the default keeps the
-    historical shape (postgres is SUPERUSER). The N1 applier suite uses superuser='supabase_admin' so that a
-    separately created `postgres` can be shaped like live (NOSUPERUSER, BYPASSRLS)."""
+    """One disposable container plus one named PGDATA volume per start(), labelled with the lane, the run and a
+    per-start nonce. `superuser` is the bootstrap superuser (POSTGRES_USER); the default keeps the historical shape
+    (postgres is SUPERUSER). The N1 applier suite uses superuser='supabase_admin' so that a separately created
+    `postgres` can be shaped like live (NOSUPERUSER, BYPASSRLS)."""
     port: int
     _watchdog: threading.Timer | None = None
 
     def __init__(self, container: str = CONTAINER, superuser: str = "postgres") -> None:
         self.container, self.superuser = container, superuser
+        self.nonces: list[str] = []          # every nonce this instance has labelled resources with
+        self.planned_volumes: list[str] = []  # per-start volume names, verified absent before creation
+        self.volume = ""
+        # start() holds this lock only around each single (time-bounded) create call; the watchdog waits for it at
+        # most DOCKER_CALL_TIMEOUT + 30 s, marks the run expired and cleans up, so nothing is created after that.
+        self._custody = threading.Lock()
+        self._expired = False
+        self._late_create_possible = False  # a create call timed out; the daemon may still complete it
+
+    def labels(self, nonce: str) -> list[str]:
+        return ["--label", f"{LANE_LABEL}={LANE}", "--label", f"{RUN_LABEL}={self.container}",
+                "--label", f"{NONCE_LABEL}={nonce}"]
+
+    def _create(self, *args: str) -> None:
+        with self._custody:
+            if self._expired:
+                raise RuntimeError(f"replica watchdog expired; not creating more resources for {self.container}")
+            try:
+                _docker(*args)
+            except subprocess.TimeoutExpired:
+                self._late_create_possible = True
+                raise
+        if self._expired:  # the watchdog fired while the call ran: the caller's except path cleans up
+            raise RuntimeError(f"replica watchdog expired during start of {self.container}")
+
+    def _volume_absent(self, name: str) -> bool:
+        """True only when Docker positively reports that the volume does not exist; any other failure raises."""
+        res = _docker("volume", "inspect", name, check=False)
+        if res.returncode == 0:
+            return False
+        if "no such volume" in (res.stderr or "").lower():
+            return True
+        raise ReplicaResidueError(f"cannot verify that volume {name} is absent: rc={res.returncode} "
+                                  f"{(res.stderr or '').strip()[:200]}")
 
     def start(self) -> None:
-        atexit.register(self.stop)
+        if _docker("image", "inspect", IMAGE, check=False).returncode != 0:
+            _docker("pull", IMAGE, timeout=IMAGE_PULL_TIMEOUT)
+        atexit.register(self._stop_at_exit)
         self._arm_watchdog()
-        _docker("run", "-d", "--rm", "--name", self.container, "-e", f"POSTGRES_PASSWORD={PASSWORD}",
-                "-e", f"POSTGRES_USER={self.superuser}", "-e", "POSTGRES_DB=postgres",
-                "-p", "127.0.0.1::5432", IMAGE)
-        out = _docker("port", self.container, "5432/tcp").stdout.strip().splitlines()[0]
-        self.port = int(out.rsplit(":", 1)[1])
-        deadline = time.time() + 90
-        while True:
-            try:
-                c = self.connect()
-                c.close()
-                # The postgis image restarts once after init; wait for the stable server.
-                time.sleep(2)
-                c = self.connect()
-                c.close()
-                return
-            except psycopg2.OperationalError:
-                if time.time() > deadline:
-                    raise
-                time.sleep(1)
+        nonce = uuid.uuid4().hex
+        self.nonces.append(nonce)
+        self.volume = f"{self.container}-pgdata-{nonce[:8]}"
+        try:
+            # Never reuse an existing PGDATA (it would skip initdb and carry old state); never delete it either.
+            if not self._volume_absent(self.volume):
+                raise ReplicaResidueError(f"replica volume {self.volume} already exists; refusing to reuse it")
+            self.planned_volumes.append(self.volume)
+            self._create("volume", "create", *self.labels(nonce), self.volume)
+            self._create("run", "-d", "--rm", "--name", self.container, *self.labels(nonce),
+                         "--mount", f"type=volume,source={self.volume},target={DATA_DIR}",
+                         "-e", f"POSTGRES_PASSWORD={PASSWORD}",
+                         "-e", f"POSTGRES_USER={self.superuser}", "-e", "POSTGRES_DB=postgres",
+                         "-p", "127.0.0.1::5432", IMAGE)
+            out = _docker("port", self.container, "5432/tcp").stdout.strip().splitlines()[0]
+            self.port = int(out.rsplit(":", 1)[1])
+            deadline = time.time() + 90
+            while True:
+                try:
+                    c = self.connect()
+                    c.close()
+                    # The postgis image restarts once after init; wait for the stable server.
+                    time.sleep(2)
+                    c = self.connect()
+                    c.close()
+                    return
+                except psycopg2.OperationalError:
+                    if time.time() > deadline:
+                        raise
+                    time.sleep(1)
+        except BaseException:
+            self.stop()  # failure during start: remove exactly what this instance created, then re-raise
+            raise
 
     def _arm_watchdog(self) -> None:
         def expire() -> None:
-            sys.stderr.write(f"replica watchdog: suite exceeded {WATCHDOG_SECONDS}s; removing {self.container} and "
-                             "exiting with status 2\n")
+            sys.stderr.write(f"replica watchdog: suite exceeded {WATCHDOG_SECONDS}s; removing the resources of "
+                             f"{self.container} and exiting with status 2\n")
             sys.stderr.flush()
-            _docker("rm", "-f", self.container, check=False)
+            got = self._custody.acquire(timeout=DOCKER_CALL_TIMEOUT + 30)
+            try:
+                self._expired = True
+                if not got:  # a create call outlived the lock wait; the daemon may still complete it
+                    self._late_create_possible = True
+                    sys.stderr.write("replica watchdog: a docker create is still in flight; late resources are "
+                                     "possible\n")
+                residue = self._full_cleanup()
+            finally:
+                if got:
+                    self._custody.release()
+            if residue:
+                sys.stderr.write(f"replica watchdog: RESIDUE after cleanup: {residue}\n")
+                sys.stderr.flush()
             os._exit(2)
+        if self._watchdog is not None:
+            self._watchdog.cancel()
         self._watchdog = threading.Timer(WATCHDOG_SECONDS, expire)
         self._watchdog.daemon = True
         self._watchdog.start()
 
+    def _call(self, deadline: float, *args: str) -> subprocess.CompletedProcess:
+        return _docker(*args, check=False, timeout=max(1.0, min(DOCKER_CALL_TIMEOUT, deadline - time.time())))
+
+    def _owned(self, deadline: float) -> tuple[list[str], list[str], list[str]]:
+        """(container ids, volume names, failures) owned by this instance: labelled with one of its nonces, or an
+        unlabelled volume with one of its planned per-start names (a `--mount` of a missing source auto-creates it).
+        A failed or timed-out query is reported as a failure, never as absence."""
+        ctrs: list[str] = []
+        vols: set[str] = set()
+        failed: list[str] = []
+
+        def query(tag: str, *args: str) -> subprocess.CompletedProcess | None:
+            try:
+                res = self._call(deadline, *args)
+            except (OSError, subprocess.SubprocessError) as exc:
+                failed.append(f"{tag}-query-failed:{type(exc).__name__}")
+                return None
+            if res.returncode != 0:
+                failed.append(f"{tag}-query-failed:rc={res.returncode}")
+                return None
+            return res
+
+        for nonce in self.nonces:
+            flt = f"label={NONCE_LABEL}={nonce}"
+            res = query("container", "ps", "-a", "-q", "--filter", flt)
+            if res is not None:
+                ctrs.extend(x for x in res.stdout.split() if x)
+            res = query("volume", "volume", "ls", "-q", "--filter", flt)
+            if res is not None:
+                vols.update(x for x in res.stdout.split() if x)
+        for name in self.planned_volumes:
+            if name in vols:
+                continue
+            try:
+                res = self._call(deadline, "volume", "inspect", "-f", "{{json .Labels}}", name)
+            except (OSError, subprocess.SubprocessError) as exc:
+                failed.append(f"volume-query-failed:{type(exc).__name__}")
+                continue
+            if res.returncode == 0:
+                labels = (res.stdout or "").strip()
+                if labels in ("", "null", "{}"):
+                    vols.add(name)
+                else:
+                    failed.append(f"volume-not-owned:{name}")  # same planned name, foreign labels: never removed
+            elif "no such volume" not in (res.stderr or "").lower():
+                failed.append(f"volume-query-failed:rc={res.returncode}")
+        return ctrs, sorted(vols), failed
+
+    def residue(self, budget: float | None = None) -> list[str]:
+        """What this instance still owns, or could not verify."""
+        ctrs, vols, failed = self._owned(time.time() + (CLEANUP_BUDGET_SECONDS if budget is None else budget))
+        return [f"container:{c}" for c in ctrs] + [f"volume:{v}" for v in vols] + failed
+
+    def cleanup(self, budget: float | None = None) -> list[str]:
+        """Remove only what this instance owns (containers with -v, then volumes); return what remains. Every docker
+        call shares one wall-clock budget, so a hung daemon cannot stretch cleanup beyond it."""
+        deadline = time.time() + (CLEANUP_BUDGET_SECONDS if budget is None else budget)
+        while True:
+            ctrs, vols, failed = self._owned(deadline)
+            try:
+                if ctrs:
+                    self._call(deadline, "rm", "-f", "-v", *ctrs)
+                for v in vols:
+                    self._call(deadline, "volume", "rm", v)
+            except (OSError, subprocess.SubprocessError):
+                pass  # reported by the residue check below
+            ctrs, vols, failed = self._owned(deadline)
+            residue = [f"container:{c}" for c in ctrs] + [f"volume:{v}" for v in vols] + failed
+            if not residue or time.time() >= deadline:
+                return residue
+            time.sleep(1)
+
+    def _full_cleanup(self) -> list[str]:
+        residue = self.cleanup()
+        if self._late_create_possible:  # sweep again for a create the daemon completed after its CLI timed out
+            time.sleep(LATE_CREATE_GRACE_SECONDS)
+            residue = self.cleanup()
+            # A create can still land after this sweep (stalled daemon). Make that checkable by hand: the container
+            # carries the nonce label; a late `docker run` re-creates its missing PGDATA source WITHOUT labels, so the
+            # exact planned volume names are printed too.
+            for nonce in self.nonces:
+                sys.stderr.write(f"replica {self.container}: a docker create timed out; check later with "
+                                 f"`docker ps -a --filter label={NONCE_LABEL}={nonce}` and "
+                                 f"`docker volume ls --filter label={NONCE_LABEL}={nonce}`\n")
+            for name in self.planned_volumes:
+                sys.stderr.write(f"replica {self.container}: also check for an unlabelled late volume with "
+                                 f"`docker volume inspect {name}`\n")
+            sys.stderr.flush()
+        return residue
+
     def stop(self) -> None:
+        """Cancel the watchdog, clean up, and assert that nothing owned by this instance remains."""
         if self._watchdog is not None:
             self._watchdog.cancel()
-        _docker("rm", "-f", self.container, check=False)
+        residue = self._full_cleanup()
+        if residue:
+            raise ReplicaResidueError(f"replica {self.container}: resources remain after cleanup: {residue}")
+
+    def _stop_at_exit(self) -> None:
+        try:
+            self.stop()
+        except Exception as exc:  # atexit cannot fail the run; make any leak or cleanup error loud instead
+            sys.stderr.write(f"REPLICA RESIDUE: {type(exc).__name__}: {exc}\n")
+            sys.stderr.flush()
 
     def connect(self, user: str | None = None, password: str = PASSWORD, **kw):
         return psycopg2.connect(host="127.0.0.1", port=self.port, user=user or self.superuser, password=password,

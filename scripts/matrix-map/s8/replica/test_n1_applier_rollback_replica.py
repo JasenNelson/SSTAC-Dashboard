@@ -144,13 +144,15 @@ def setUpModule() -> None:  # noqa: N802
                                 "path, or S8_N1_ROLLBACK_PATH=none to skip the rollback steps explicitly)")
     lo.verify_code_identity = lambda _sha: None  # synthetic manifests pin no commit; unit-tested elsewhere
     rep.REPLICA = _N1_REPLICA
-    rep.REPLICA.start()
     try:
+        rep.REPLICA.start()
         _setup()
     except BaseException:
-        rep.REPLICA.stop()
-        rep.REPLICA = _SAVED_REPLICA
-        lo.verify_code_identity = _SAVED_IDENTITY
+        try:
+            rep.REPLICA.stop()
+        finally:
+            rep.REPLICA = _SAVED_REPLICA
+            lo.verify_code_identity = _SAVED_IDENTITY
         raise
 
 

@@ -1,12 +1,16 @@
 """Run-flag patch for the S8 replica harness (scripts/matrix-map/s8/replica/test_release_control_replica.py).
 
-The S8 harness is reused READ-ONLY (scripts/matrix-map/s8/** stays byte-identical). This module patches, in the
-current process only, the harness's `_docker` helper so that every replica container:
+The S8 harness is reused without editing it from here. This module patches, in the current process only, the
+harness's `_docker` helper so that every replica container:
   * runs with PGDATA on tmpfs (`--tmpfs /var/lib/postgresql/data:rw`), so no anonymous volume is created;
   * is named `retained-g1-<uuid8>` (a fresh name per `docker run`; later commands naming the harness's original
     container name are mapped to the current one);
-  * is stopped with `docker stop <name>` (the container runs with --rm, so stopping removes it) instead of
-    `docker rm -f` (never `rm -f` without -v, never prune).
+  * is removed with `docker rm -f -v <current name or id>` (also removes a container that was created but never
+    started; tmpfs means there is no volume to keep) (never prune);
+  * does not get the harness's named PGDATA volume: the harness's `--mount ...target=/var/lib/postgresql/data` is
+    dropped from `docker run` and its `docker volume create` is skipped (not run), so no volume exists at all; the
+    harness's own nonce-label cleanup and residue assertion still run unchanged. Every call keeps the harness's
+    docker call timeout (default rep.DOCKER_CALL_TIMEOUT).
 After every `docker run` the container's mounts are inspected; any mount of type 'volume' raises immediately.
 
 Optionally (install_retained_after_n1) the harness's apply_n1_migration also applies the retained-cohort
@@ -19,11 +23,13 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import uuid
 
-TMPFS_FLAGS = ["--tmpfs", "/var/lib/postgresql/data:rw"]
+DATA_DIR = "/var/lib/postgresql/data"
+TMPFS_FLAGS = ["--tmpfs", f"{DATA_DIR}:rw"]
 CONTAINER_PREFIX = "retained-g1-"
 STARTED: list[str] = []          # every container name this process started, in order
 _ALIAS: dict[str, str] = {}      # harness name -> current retained-g1 name
@@ -34,26 +40,49 @@ RETAINED_MIGRATION = pathlib.Path(os.environ.get("RETAINED_MIGRATION_PATH") or R
                                   / "20261217120000_matrix_map_retained_cohort_generalization.sql")
 
 
-def _raw_docker(args: list[str], check: bool) -> subprocess.CompletedProcess:
-    return subprocess.run(["docker", *args], capture_output=True, text=True, check=check)
+def _raw_docker(args: list[str], check: bool, timeout: float | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(["docker", *args], capture_output=True, text=True, check=check, timeout=timeout)
 
 
-def rewrite(args: list[str]) -> list[str]:
-    """Pure: the docker argument list the patched helper actually runs (unit-testable without Docker)."""
+HARNESS_PGDATA = re.compile(r"^.+-pgdata-[0-9a-f]{8}$")
+HARNESS_RUN_LABEL = "com.sstac.replica.run="
+
+
+def _is_harness_pgdata(a: list[str]) -> bool:
+    """The S8 harness's per-start PGDATA volume: `<container>-pgdata-<nonce8>` carrying the harness run label."""
+    return bool(a) and HARNESS_PGDATA.match(a[-1]) is not None and any(
+        x.startswith(HARNESS_RUN_LABEL) for x in a)
+
+
+def rewrite(args: list[str]) -> list[str] | None:
+    """Pure: the docker argument list the patched helper actually runs (unit-testable without Docker); None means the
+    command is skipped (the harness's PGDATA `volume create`, which tmpfs replaces)."""
     a = list(args)
+    if a[:2] == ["volume", "create"] and _is_harness_pgdata(a):
+        return None
     if a and a[0] == "run":
         i = a.index("--name")
         new = f"{CONTAINER_PREFIX}{uuid.uuid4().hex[:8]}"
         _ALIAS[a[i + 1]] = new
         a[i + 1] = new
-        return ["run", *TMPFS_FLAGS, *a[1:]]
-    if a[:2] == ["rm", "-f"]:
-        return ["stop", *[_ALIAS.get(x, x) for x in a[2:]]]
+        out: list[str] = []
+        skip = False
+        for j, x in enumerate(a[1:], start=1):
+            if skip:
+                skip = False
+                continue
+            if x == "--mount" and j + 1 < len(a) and f"target={DATA_DIR}" in a[j + 1].split(","):
+                skip = True
+                continue
+            out.append(x)
+        return ["run", *TMPFS_FLAGS, *out]
+    if a and a[0] == "rm":
+        return ["rm", "-f", "-v", *[_ALIAS.get(x, x) for x in a[1:] if not x.startswith("-")]]
     return [_ALIAS.get(x, x) for x in a]
 
 
-def assert_no_volume(name: str) -> None:
-    out = _raw_docker(["inspect", "-f", "{{json .Mounts}}", name], check=True).stdout.strip()
+def assert_no_volume(name: str, timeout: float | None = None) -> None:
+    out = _raw_docker(["inspect", "-f", "{{json .Mounts}}", name], check=True, timeout=timeout).stdout.strip()
     mounts = json.loads(out or "[]") or []
     volumes = [m for m in mounts if m.get("Type") == "volume"]
     if volumes:
@@ -65,15 +94,20 @@ def install(rep) -> None:
     if getattr(rep, "_retained_tmpfs_installed", False):
         return
 
-    def patched(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    default_timeout = getattr(rep, "DOCKER_CALL_TIMEOUT", None)
+
+    def patched(*args: str, check: bool = True, timeout: float | None = None) -> subprocess.CompletedProcess:
+        timeout = default_timeout if timeout is None else timeout
         a = rewrite(list(args))
-        res = _raw_docker(a, check=check)
+        if a is None:
+            return subprocess.CompletedProcess(["docker", *args], 0, "", "")
+        res = _raw_docker(a, check=check, timeout=timeout)
         if a[0] == "run":
             name = a[a.index("--name") + 1]
             STARTED.append(name)
             sys.stderr.write(f"replica container started: {name} (tmpfs PGDATA)\n")
             sys.stderr.flush()
-            assert_no_volume(name)
+            assert_no_volume(name, timeout=timeout)
         return res
 
     rep._docker = patched

@@ -1,7 +1,7 @@
 """Replica rehearsal of supabase/migrations/20261217120000_matrix_map_retained_cohort_generalization.sql.
 
 Runs ONLY against one disposable local Docker container (postgis/postgis:17-3.5-alpine, PGDATA on tmpfs, named
-retained-g1-<uuid8>, stopped with `docker stop`), started through the S8 replica harness with the run-flag patch in
+retained-g1-<uuid8>, removed with `docker rm -f -v`), started through the S8 replica harness with the run-flag patch in
 _replica_tmpfs.py. Never connects to a hosted database; DATABASE_URL is never read. Synthetic data only: no held
 identifiers, labels, values or hashes.
 
@@ -317,12 +317,14 @@ def measured(cur, doc: str, occ: str, event: str, substance: str, origin: str, *
 # ------------------------------------------------------------------------------------------------------------
 def setUpModule() -> None:  # noqa: N802
     rep.REPLICA, S["saved_replica"] = REPLICA, rep.REPLICA
-    REPLICA.start()
     try:
+        REPLICA.start()
         _setup()
     except BaseException:
-        REPLICA.stop()
-        rep.REPLICA = S["saved_replica"]
+        try:
+            REPLICA.stop()
+        finally:
+            rep.REPLICA = S["saved_replica"]
         raise
 
 
