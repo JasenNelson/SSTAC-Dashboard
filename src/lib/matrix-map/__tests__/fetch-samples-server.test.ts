@@ -190,3 +190,72 @@ describe('fetchMatrixMapSamplesServerSide -- bbox-lane Stage 1 fields', () => {
     expect(initialMapData.hidden_dra_ids).toEqual(['d1', 'd2', 'd3']);
   });
 });
+
+// Group 4a (2026-12-19): stations with no measurement and no source position.
+describe('fetchMatrixMapSamplesServerSide -- group 4a include-empty switch', () => {
+  const okPayload = {
+    visible_samples: [oneSample],
+    hidden_sample_count: 0,
+    hidden_dra_count: 0,
+    hidden_dra_ids: [],
+    data_snapshot_version: 'v',
+  };
+
+  it('default call sends only p_bbox (works against the old and the new RPC)', async () => {
+    const rpc = vi.fn(async () => ({ data: okPayload, error: null }));
+    await fetchMatrixMapSamplesServerSide(mockClient({}, rpc), null);
+    expect(rpc).toHaveBeenCalledTimes(1);
+    expect(rpc).toHaveBeenCalledWith('fetch_samples_with_hidden_summary', { p_bbox: null });
+  });
+
+  it('includeEmpty: true sends p_include_empty: true', async () => {
+    const rpc = vi.fn(async () => ({ data: { ...okPayload, empty_samples_included: true }, error: null }));
+    const { initialMapData } = await fetchMatrixMapSamplesServerSide(mockClient({}, rpc), null, {
+      includeEmpty: true,
+    });
+    expect(rpc).toHaveBeenCalledWith('fetch_samples_with_hidden_summary', {
+      p_bbox: null,
+      p_include_empty: true,
+    });
+    expect(initialMapData.empty_samples_included).toBe(true);
+  });
+
+  it.each(['PGRST202', '42883'])(
+    'retries once without p_include_empty when the old RPC answers %s',
+    async (code) => {
+      const rpc = vi
+        .fn()
+        .mockResolvedValueOnce({ data: null, error: { message: 'no such function', code } })
+        .mockResolvedValueOnce({ data: okPayload, error: null });
+      const { initialMapData, fetchErrorMessage } = await fetchMatrixMapSamplesServerSide(
+        mockClient({}, rpc),
+        null,
+        { includeEmpty: true },
+      );
+      expect(rpc).toHaveBeenCalledTimes(2);
+      expect(rpc).toHaveBeenLastCalledWith('fetch_samples_with_hidden_summary', { p_bbox: null });
+      expect(fetchErrorMessage).toBeNull();
+      expect(initialMapData.visible_samples).toHaveLength(1);
+      // The old RPC does not report the flag.
+      expect(initialMapData.empty_samples_included).toBeNull();
+    },
+  );
+
+  it('does not retry other errors, and never retries the default call', async () => {
+    const rpcA = vi.fn(async () => ({ data: null, error: { message: 'boom', code: '42501' } }));
+    const a = await fetchMatrixMapSamplesServerSide(mockClient({}, rpcA), null, { includeEmpty: true });
+    expect(rpcA).toHaveBeenCalledTimes(1);
+    expect(a.fetchErrorMessage).not.toBeNull();
+
+    const rpcB = vi.fn(async () => ({ data: null, error: { message: 'missing', code: 'PGRST202' } }));
+    const b = await fetchMatrixMapSamplesServerSide(mockClient({}, rpcB), null);
+    expect(rpcB).toHaveBeenCalledTimes(1);
+    expect(b.fetchErrorMessage).not.toBeNull();
+  });
+
+  it('passes empty_samples_included: false through', async () => {
+    const rpc = vi.fn(async () => ({ data: { ...okPayload, empty_samples_included: false }, error: null }));
+    const { initialMapData } = await fetchMatrixMapSamplesServerSide(mockClient({}, rpc), null);
+    expect(initialMapData.empty_samples_included).toBe(false);
+  });
+});

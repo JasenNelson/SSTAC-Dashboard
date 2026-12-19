@@ -10,6 +10,8 @@
 //
 // Query params (all optional; any missing/blank/invalid => province-wide):
 //   ?min_lng&min_lat&max_lng&max_lat  (WGS84 viewport edges)
+//   ?include_empty=1  (group 4a: ask for stations with no measurement and no source
+//                      position; the RPC honours it only for admin/matrix_admin callers)
 //
 // SECURITY POSTURE (carry the Stage 1 rigor):
 //   - Auth: must be a logged-in user (401). NO user_roles gate here -- the route
@@ -87,8 +89,9 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
   }
 
   const bbox = parseBboxParams(request.nextUrl.searchParams);
+  const includeEmpty = request.nextUrl.searchParams.get('include_empty') === '1';
   const { initialMapData, fetchErrorMessage } =
-    await fetchMatrixMapSamplesServerSide(supabase, bbox);
+    await fetchMatrixMapSamplesServerSide(supabase, bbox, { includeEmpty });
 
   return respond({ ...initialMapData, fetchErrorMessage }, 200);
 }

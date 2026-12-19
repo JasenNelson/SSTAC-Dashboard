@@ -166,6 +166,9 @@ export interface MatrixMapData {
   returned_sample_count?: number;
   truncated?: boolean;
   bbox_applied?: boolean;
+  // Group 4a (2026-12-19): true when stations with no measurement and no source position were
+  // included (admin toggle), false when omitted, null/absent when the RPC predates the change.
+  empty_samples_included?: boolean | null;
 }
 
 /**
