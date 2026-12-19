@@ -92,7 +92,7 @@ describe('GET /api/matrix-map/samples', () => {
       minLat: 48,
       maxLng: -122,
       maxLat: 50,
-    });
+    }, { includeEmpty: false });
     const body = await res.json();
     expect(body).toHaveProperty('visible_samples');
     expect(body).toHaveProperty('fetchErrorMessage', null);
@@ -102,6 +102,29 @@ describe('GET /api/matrix-map/samples', () => {
     vi.mocked(createServerClient).mockReturnValue(mkSupabase({ user: { id: 'u1' } }));
     const res = await GET(mkReq(''));
     expect(res.status).toBe(200);
-    expect(fetchMatrixMapSamplesServerSide).toHaveBeenCalledWith(expect.anything(), null);
+    expect(fetchMatrixMapSamplesServerSide).toHaveBeenCalledWith(expect.anything(), null, {
+      includeEmpty: false,
+    });
   });
+
+  // Group 4a (2026-12-19): the admin "stations without data" switch.
+  it('forwards include_empty=1 as includeEmpty: true', async () => {
+    vi.mocked(createServerClient).mockReturnValue(mkSupabase({ user: { id: 'u1' } }));
+    const res = await GET(mkReq('include_empty=1'));
+    expect(res.status).toBe(200);
+    expect(fetchMatrixMapSamplesServerSide).toHaveBeenCalledWith(expect.anything(), null, {
+      includeEmpty: true,
+    });
+  });
+
+  it.each(['include_empty=true', 'include_empty=0', 'include_empty='])(
+    'treats %s as includeEmpty: false (only the exact value 1 opts in)',
+    async (query) => {
+      vi.mocked(createServerClient).mockReturnValue(mkSupabase({ user: { id: 'u1' } }));
+      await GET(mkReq(query));
+      expect(fetchMatrixMapSamplesServerSide).toHaveBeenCalledWith(expect.anything(), null, {
+        includeEmpty: false,
+      });
+    },
+  );
 });

@@ -346,9 +346,20 @@ async function buildSelectionExport(
   authClient: SupabaseClient,
   payload: ExportPayload,
 ): Promise<{ csv: string; filename: string; rowCount: number; byteLength: number } | NextResponse> {
-  const { data, error } = await authClient
-    .schema('matrix_map')
-    .rpc('fetch_samples_with_hidden_summary', { p_bbox: null });
+  const callSamples = (args: Record<string, unknown>) =>
+    authClient.schema('matrix_map').rpc('fetch_samples_with_hidden_summary', args);
+  // Group 4a (2026-12-19): a selection export lists exactly the stations the caller selected, so
+  // it always asks for stations without data too (codex luna R1 P2: a station selected while the
+  // admin switch was on must not vanish from the CSV after the switch is turned off). The RPC
+  // honours p_include_empty only for admin/matrix_admin; for members it changes nothing.
+  let { data, error } = await callSamples({ p_bbox: null, p_include_empty: true });
+  // The pre-migration RPC has no p_include_empty and already returns every station.
+  if (
+    error &&
+    ['PGRST202', '42883'].includes(String((error as { code?: unknown }).code ?? ''))
+  ) {
+    ({ data, error } = await callSamples({ p_bbox: null }));
+  }
 
   if (error) {
     return NextResponse.json(

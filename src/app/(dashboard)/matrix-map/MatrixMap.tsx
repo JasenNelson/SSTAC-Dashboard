@@ -48,6 +48,8 @@ import {
 } from '@/lib/maps/wms-identify';
 import { useMatrixMapIdentifyStore } from '@/stores/matrix-map/identifyStore';
 import { useMatrixMapSelectionStore } from '@/stores/matrix-map/selectionStore';
+import { useMatrixMapEmptySamplesStore } from '@/stores/matrix-map/emptySamplesStore';
+import { checkCurrentUserAdminStatus } from '@/lib/admin-utils';
 import {
   getMapFilteredSamples,
   hasActiveMatrixMapFilters,
@@ -386,6 +388,16 @@ export function MatrixMap({
   // fetch of the exact same viewport (cleared on settle by the owning fetch).
   const inFlightKeyRef = useRef<string | null>(null);
   const isMountedRef = useRef<boolean>(true);
+  // Group 4a (2026-12-19): admin-only "stations without data" switch. The default server payload
+  // omits stations with no measurement and no source position; the switch refetches the current
+  // viewport with include_empty=1 (the RPC ignores it for members). The key suffix keeps the
+  // dedupe from treating the two variants of one viewport as the same load.
+  const includeEmptySamples = useMatrixMapEmptySamplesStore((s) => s.includeEmptySamples);
+  const setIncludeEmptySamples = useMatrixMapEmptySamplesStore((s) => s.setIncludeEmptySamples);
+  const includeEmptyRef = useRef<boolean>(includeEmptySamples);
+  includeEmptyRef.current = includeEmptySamples;
+  const runViewportFetchRef = useRef<((force?: boolean) => Promise<void>) | null>(null);
+  const [canIncludeEmpty, setCanIncludeEmpty] = useState(false);
   // Fire-once auto-fit: fit-bounds must run only on the initial load, never on a
   // viewport refetch (which would auto-zoom and fight the user's pan).
   const hasFitBoundsRef = useRef<boolean>(false);
@@ -414,7 +426,45 @@ export function MatrixMap({
     lastLoadedKeyRef.current = VIEWPORT_PROVINCE_KEY;
     inFlightKeyRef.current = null;
     setRefetchError(null);
+    // Group 4a: the server payload never includes empty stations; restore them if the admin
+    // switch is on (the suffixed viewport key differs, so this is not deduped away).
+    if (includeEmptyRef.current) void runViewportFetchRef.current?.(true);
   }, [initialMapData]);
+
+  // Group 4a: the switch is offered to admin/matrix_admin only (cosmetic; the RPC enforces it).
+  // It does not persist across visits: unmounting the map turns it off again.
+  useEffect(() => {
+    let cancelled = false;
+    checkCurrentUserAdminStatus().then((value) => {
+      if (!cancelled) setCanIncludeEmpty(value);
+    });
+    return () => {
+      cancelled = true;
+      setIncludeEmptySamples(false);
+    };
+  }, [setIncludeEmptySamples]);
+
+  // Group 4a: refetch the current viewport whenever the switch changes (not on first render).
+  // Forced: a switch change must always supersede an in-flight reply for the other variant, even
+  // when the target key equals the last loaded key (Leg 1a R1 P2-1: on -> off before the 'on' reply
+  // arrived would otherwise dedupe away and let the stale 'on' reply land).
+  const includeEmptyMountedRef = useRef(false);
+  useEffect(() => {
+    if (!includeEmptyMountedRef.current) {
+      includeEmptyMountedRef.current = true;
+      return;
+    }
+    void runViewportFetchRef.current?.(true);
+  }, [includeEmptySamples]);
+
+  // Group 4a capability gate: only the post-migration RPC reports empty_samples_included (a
+  // boolean); the pre-migration RPC omits it (mapped to null) and already returns every station.
+  // So the switch is offered only once the new RPC is live, and is switched off if a later payload
+  // comes from the old RPC (e.g. a rollback), so it can never sit 'on' while hidden.
+  const emptySamplesRpcLive = typeof mapData.empty_samples_included === 'boolean';
+  useEffect(() => {
+    if (!emptySamplesRpcLive && includeEmptyRef.current) setIncludeEmptySamples(false);
+  }, [emptySamplesRpcLive, setIncludeEmptySamples]);
   // PR-MAP-10 (bugfix): identifiedFeatures lives in
   // src/stores/matrix-map/identifyStore.ts so MatrixMapLeftPanel can
   // subscribe to identify-tool / identify-area results across the
@@ -717,18 +767,27 @@ export function MatrixMap({
         };
       };
 
-      const runViewportFetch = async () => {
-        const { key, bbox } = computeViewport();
+      const runViewportFetch = async (force = false) => {
+        const viewport = computeViewport();
+        const { bbox } = viewport;
+        const includeEmpty = includeEmptyRef.current;
+        const key = includeEmpty ? `${viewport.key}|empty` : viewport.key;
         // Dedupe against the last LOADED viewport + any identical in-flight fetch.
         // (codex P2): never dedupe against an optimistic key, or an aborted/failed
         // fetch would wedge a never-loaded viewport as "current" and skip its retry.
-        if (key === lastLoadedKeyRef.current) return;
-        if (key === inFlightKeyRef.current) return;
+        if (!force && key === lastLoadedKeyRef.current) return;
+        if (!force && key === inFlightKeyRef.current) return;
         const rpcBbox = toRpcBbox(bbox); // null => province-wide (capped) overview
-        const qs = rpcBbox
-          ? `?min_lng=${rpcBbox.min_lng}&min_lat=${rpcBbox.min_lat}` +
-            `&max_lng=${rpcBbox.max_lng}&max_lat=${rpcBbox.max_lat}`
-          : '';
+        const params: string[] = rpcBbox
+          ? [
+              `min_lng=${rpcBbox.min_lng}`,
+              `min_lat=${rpcBbox.min_lat}`,
+              `max_lng=${rpcBbox.max_lng}`,
+              `max_lat=${rpcBbox.max_lat}`,
+            ]
+          : [];
+        if (includeEmpty) params.push('include_empty=1');
+        const qs = params.length > 0 ? `?${params.join('&')}` : '';
 
         // Drop any in-flight request; advance the sequence so its late reply is
         // ignored. The new fetch now OWNS inFlightKeyRef; the aborted one's catch
@@ -785,6 +844,11 @@ export function MatrixMap({
         }
       };
 
+      runViewportFetchRef.current = runViewportFetch;
+      // Group 4a (sol R2 P2): the admin switch may have been turned on while the map was still
+      // initialising, when there was no fetch to call yet; replay it now that there is one.
+      if (includeEmptyRef.current) void runViewportFetch(true);
+
       const onViewportSettle = () => {
         if (viewportDebounceRef.current) clearTimeout(viewportDebounceRef.current);
         viewportDebounceRef.current = setTimeout(() => {
@@ -814,6 +878,7 @@ export function MatrixMap({
       viewportAbortRef.current?.abort();
       viewportAbortRef.current = null;
       viewportFetchSeqRef.current += 1; // invalidate any reply mid-flight
+      runViewportFetchRef.current = null; // group 4a: no switch refetch against a removed map
       if (mapInstanceRef.current) {
         mapInstanceRef.current.remove();
         mapInstanceRef.current = null;
@@ -1625,6 +1690,21 @@ export function MatrixMap({
             </div>
           )}
         </div>
+      )}
+
+      {/* Group 4a: admin-only switch for stations that have no measurement and no source position. */}
+      {canIncludeEmpty && emptySamplesRpcLive && (
+        <label
+          data-testid="matrix-map-include-empty-toggle"
+          className="absolute bottom-16 left-4 z-[1000] flex items-center gap-2 bg-white/95 dark:bg-slate-800/95 border border-slate-200 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 px-3 py-1.5 rounded-lg shadow"
+        >
+          <input
+            type="checkbox"
+            checked={includeEmptySamples}
+            onChange={(e) => setIncludeEmptySamples(e.target.checked)}
+          />
+          Show stations without data (admin)
+        </label>
       )}
 
       {/* bbox-lane Stage 2: capped-overview / truncated hint. The RPC caps every

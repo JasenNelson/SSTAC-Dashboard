@@ -34,6 +34,18 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { EMPTY_MATRIX_MAP_DATA, type MatrixMapData } from '@/app/(dashboard)/matrix-map/types';
 import { type MatrixMapBbox, toRpcBbox } from './bbox';
 
+export interface FetchSamplesServerSideOptions {
+  /**
+   * Group 4a (2026-12-19): ask for stations that have neither a measurement nor a source position.
+   * The RPC honours it only for admin/matrix_admin callers. Sent only when true, so the default
+   * call stays {p_bbox} and works against both the old and the new RPC.
+   */
+  includeEmpty?: boolean;
+}
+
+/** PostgREST / Postgres codes for "no function with these argument names" (old RPC). */
+const MISSING_OVERLOAD_CODES = new Set(['PGRST202', '42883']);
+
 export interface FetchSamplesServerSideResult {
   initialMapData: MatrixMapData;
   fetchErrorMessage: string | null;
@@ -60,6 +72,7 @@ export interface FetchSamplesServerSideResult {
 export async function fetchMatrixMapSamplesServerSide(
   supabase: SupabaseClient,
   bbox: MatrixMapBbox | null = null,
+  options: FetchSamplesServerSideOptions = {},
 ): Promise<FetchSamplesServerSideResult> {
   let initialMapData: MatrixMapData = EMPTY_MATRIX_MAP_DATA;
   let fetchErrorMessage: string | null = null;
@@ -72,9 +85,21 @@ export async function fetchMatrixMapSamplesServerSide(
     // ("schema not in exposed schemas"). Without .schema('matrix_map'),
     // PostgREST routes to the default schema (public) and fails with
     // PGRST202 ("function not found").
-    const { data: rpcData, error: rpcErr } = await supabase
-      .schema('matrix_map')
-      .rpc('fetch_samples_with_hidden_summary', { p_bbox });
+    const callRpc = (args: Record<string, unknown>) =>
+      supabase.schema('matrix_map').rpc('fetch_samples_with_hidden_summary', args);
+    let { data: rpcData, error: rpcErr } = await callRpc(
+      options.includeEmpty === true ? { p_bbox, p_include_empty: true } : { p_bbox },
+    );
+    // Group 4a: before the migration is applied the RPC has no p_include_empty argument. The old
+    // RPC already returns every station (empty ones included), which is exactly what the admin
+    // asked for, so retry once without the argument.
+    if (
+      rpcErr &&
+      options.includeEmpty === true &&
+      MISSING_OVERLOAD_CODES.has(String((rpcErr as { code?: unknown }).code ?? ''))
+    ) {
+      ({ data: rpcData, error: rpcErr } = await callRpc({ p_bbox }));
+    }
 
     if (rpcErr) {
       // Diagnostic logging: surface the actual PostgREST error to the
@@ -127,6 +152,11 @@ export async function fetchMatrixMapSamplesServerSide(
             : visible.length,
         truncated: parsed.truncated === true,
         bbox_applied: parsed.bbox_applied === true,
+        // Group 4a: absent from the pre-migration RPC, which always included empty stations.
+        empty_samples_included:
+          typeof parsed.empty_samples_included === 'boolean'
+            ? parsed.empty_samples_included
+            : null,
       };
     }
   } catch (thrownErr) {
