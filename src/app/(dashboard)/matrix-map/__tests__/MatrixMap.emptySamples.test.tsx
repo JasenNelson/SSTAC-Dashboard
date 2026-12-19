@@ -9,7 +9,23 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import React from 'react';
 
-vi.mock('leaflet', () => ({ default: {} }));
+// MatrixMap's init effect does `await import('leaflet')` and then builds the map. With a bare `{ default: {} }`
+// mock the import resolves, and on a slow runner (CI) it resolved while the map was still mounted, so init
+// reached L.map and threw an unhandled rejection. This inert stub lets init run to completion whatever the
+// timing: every property, call and `new` returns the stub, it converts to 0 as a number, and it is not a
+// thenable. These tests exercise the switch, its capability gate and its store wiring, not the map itself.
+vi.mock('leaflet', () => {
+  const stub: unknown = new Proxy(function leafletStub() {}, {
+    get: (_target, prop) => {
+      if (prop === 'then') return undefined;
+      if (prop === Symbol.toPrimitive) return () => 0;
+      return stub;
+    },
+    apply: () => stub,
+    construct: () => stub as object,
+  });
+  return { default: stub };
+});
 vi.mock('leaflet/dist/leaflet.css', () => ({}));
 vi.mock('leaflet.markercluster', () => ({ default: {} }));
 vi.mock('leaflet.markercluster/dist/MarkerCluster.css', () => ({}));
