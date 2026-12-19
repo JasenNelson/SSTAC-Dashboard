@@ -20,6 +20,8 @@ import tempfile
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
+OLD_MH_SIG = "matrix_map.fetch_samples_with_hidden_summary(jsonb)"
+NEW_MH_SIG = "matrix_map.fetch_samples_with_hidden_summary(jsonb, boolean)"
 
 
 def _load(name: str, path: pathlib.Path):
@@ -144,7 +146,7 @@ class Fx:
             "site_rows": [["2001-02-03", "syn-metal-a", "mg/kg", "3.0", None, "901", LIVE_DRA, "SYN-3"]],
             "site_samples": [["901", ["2001-02-03"], LIVE_DRA, "SYN-3"]],
             "located_visible_total": 10, "unlocated_total": 0,
-            "member_hidden_md5": W.MEMBER_HIDDEN_SUMMARY_DEF_MD5, "member_hidden_predicates": True,
+            "member_hidden": [[OLD_MH_SIG, W.MEMBER_HIDDEN_SUMMARY_ACCEPTED[OLD_MH_SIG], True]],
             "constraints": dict(GENERALIZED)}
         self.perm_overrides: dict = {}
 
@@ -538,8 +540,9 @@ class Candidate(unittest.TestCase):
         with self.assertRaises(ImportError):
             P._load_s8_planner(HERE / "retained_load_plan.py")
         text = (HERE.parent / "s8" / "s8_aquatic_load.py").read_text(encoding="ascii")
-        self.assertIn(f'MEMBER_HIDDEN_SUMMARY_DEF_MD5 = "{W.MEMBER_HIDDEN_SUMMARY_DEF_MD5}"', text)
         s8 = dict(re.findall(r'"(matrix_map\.[^"]+)": "([0-9a-f]{32})"', text))
+        for sig, m in W.MEMBER_HIDDEN_SUMMARY_ACCEPTED.items():  # the reviewed member-hidden pairs are identical
+            self.assertEqual(s8.get(sig), m, sig)
         shared = {s: m for s, m in W.RETAINED_FUNCTION_DEF_MD5.items() if s != W.COVERAGE_RPCS[1]}
         self.assertEqual(len(shared), 9)
         for s_, m in shared.items():
@@ -777,7 +780,7 @@ class LoaderOffline(unittest.TestCase):
     @staticmethod
     def _live():
         return {"functions": {s: {"md5": m, "owner": "matrix_map_owner"} for s, m in W.RETAINED_FUNCTION_DEF_MD5.items()},
-                "member_hidden": {"md5": W.MEMBER_HIDDEN_SUMMARY_DEF_MD5, "predicates": True},
+                "member_hidden": [[OLD_MH_SIG, W.MEMBER_HIDDEN_SUMMARY_ACCEPTED[OLD_MH_SIG], True]],
                 "constraints": {f"{t}.{n}": m for (t, n), m in W.RETAINED_CONSTRAINT_DEF_MD5.items()},
                 "triggers": {f"{t}.{n}": [m, "O"] for (t, n), m in W.RETAINED_TRIGGER_DEF_MD5.items()},
                 "source_positions_security": {"rls": True, "force": True, "policies": 0,
@@ -799,61 +802,88 @@ class LoaderOffline(unittest.TestCase):
                 self.assertTrue(any(needle in p for p in W.check_pins(live)))
 
     def test_check_pins_covers_the_member_hidden_function(self):
-        """Review Leg1a G2 r5 P3-1: every pin read (so the FINAL one before COMMIT too) checks the member-hidden
-        suppression function's md5 AND its two release-control predicates; a missing entry refuses."""
-        sig = W.MEMBER_HIDDEN_SUMMARY_SIG
-        self.assertEqual(sig, "matrix_map.fetch_samples_with_hidden_summary(jsonb)")
+        """Review Leg1a G2 r5 P3-1 + group 4a: every pin read (so the FINAL one before COMMIT too) checks the member-hidden
+        suppression function: exactly one overload, a reviewed (signature, md5) pair, both release-control predicates.
+        Either reviewed pair passes; anything else refuses."""
+        self.assertEqual(set(W.MEMBER_HIDDEN_SUMMARY_ACCEPTED), {OLD_MH_SIG, NEW_MH_SIG})
+        self.assertEqual(W.MEMBER_HIDDEN_SUMMARY_ACCEPTED[OLD_MH_SIG], "809ddce47f5934fefef5b469fea727ac")
+        self.assertEqual(W.MEMBER_HIDDEN_SUMMARY_ACCEPTED[NEW_MH_SIG], "1265357a7beb9a9f14759eaeeca9a284")
+        old_md5, new_md5 = W.MEMBER_HIDDEN_SUMMARY_ACCEPTED[OLD_MH_SIG], W.MEMBER_HIDDEN_SUMMARY_ACCEPTED[NEW_MH_SIG]
         self.assertEqual(W.check_pins(self._live()), [])
-        for name, mut in (("md5", lambda L: L["member_hidden"].update(md5="0" * 32)),
-                          ("predicates_false", lambda L: L["member_hidden"].update(predicates=False)),
-                          ("predicates_null", lambda L: L["member_hidden"].update(predicates=None)),
-                          ("function_absent", lambda L: L["member_hidden"].update(md5=None, predicates=None)),
-                          ("entry_missing", lambda L: L.pop("member_hidden"))):
+        live = self._live()
+        live["member_hidden"] = [[NEW_MH_SIG, new_md5, True]]
+        self.assertEqual(W.check_pins(live), [])
+        want = [f"PIN_MISMATCH {W.MEMBER_HIDDEN_SUMMARY_NAME} (member-hidden suppression signature / md5 / predicates)"]
+        for name, rows in (("md5", [[OLD_MH_SIG, "0" * 32, True]]),
+                           ("old_sig_new_md5", [[OLD_MH_SIG, new_md5, True]]),
+                           ("new_sig_old_md5", [[NEW_MH_SIG, old_md5, True]]),
+                           ("unknown_sig", [["matrix_map.fetch_samples_with_hidden_summary(text)", old_md5, True]]),
+                           ("predicates_false", [[NEW_MH_SIG, new_md5, False]]),
+                           ("predicates_null", [[OLD_MH_SIG, old_md5, None]]),
+                           ("both_overloads", [[OLD_MH_SIG, old_md5, True], [NEW_MH_SIG, new_md5, True]]),
+                           ("function_absent", []),
+                           ("short_row", [[OLD_MH_SIG, old_md5]]),
+                           ("entry_none", None),
+                           ("entry_missing", "POP")):
             with self.subTest(name):
                 live = self._live()
-                mut(live)
-                self.assertEqual(W.check_pins(live),
-                                 [f"PIN_MISMATCH {sig} (member-hidden suppression md5 / predicates)"])
+                if rows == "POP":
+                    live.pop("member_hidden")
+                else:
+                    live["member_hidden"] = rows
+                self.assertEqual(W.check_pins(live), want)
+
+    def test_member_hidden_machinery_identical_in_both_loaders(self):
+        """The retained writer must apply the same member-hidden rule as the S8 writer (same pairs, SQL, predicates)."""
+        sys.path.insert(0, str(HERE.parent / "s8"))
+        import s8_aquatic_load as s8w
+        self.assertEqual(s8w.MEMBER_HIDDEN_SUMMARY_ACCEPTED, W.MEMBER_HIDDEN_SUMMARY_ACCEPTED)
+        self.assertEqual(s8w.MEMBER_HIDDEN_SUMMARY_SQL, W.MEMBER_HIDDEN_SUMMARY_SQL)
+        self.assertEqual(s8w.MEMBER_HIDDEN_PREDICATES, W.MEMBER_HIDDEN_PREDICATES)
+        self.assertEqual(s8w.MEMBER_HIDDEN_SUMMARY_NAME, W.MEMBER_HIDDEN_SUMMARY_NAME)
+        old_md5 = W.MEMBER_HIDDEN_SUMMARY_ACCEPTED[OLD_MH_SIG]
+        for rows, ok in (([[OLD_MH_SIG, old_md5, True]], True), ([[OLD_MH_SIG, old_md5, False]], False),
+                         ([[NEW_MH_SIG, old_md5, True]], False), ([], False), (None, False)):
+            with self.subTest(rows=rows):
+                self.assertIs(s8w.member_hidden_suppressed(rows), ok)
+                self.assertIs(W.member_hidden_suppressed(rows), ok)
 
     def test_read_pins_reads_the_member_hidden_function(self):
-        """read_pins issues the member-hidden md5 + predicate read and records exactly what the server returned."""
+        """read_pins issues the member-hidden overload read and records exactly what the server returned."""
         class Cur:
-            def __init__(self, member_row):
-                self.sql, self.params, self.member_row = [], [], member_row
+            def __init__(self, member_rows):
+                self.sql, self.params, self.member_rows = [], [], member_rows
 
             def execute(self, sql, params=None):
                 self.sql.append(sql)
                 self.params.append(params)
 
             def fetchall(self):
-                return []
+                return list(self.member_rows) if self.sql[-1] == W.MEMBER_HIDDEN_SUMMARY_SQL else []
 
             def fetchone(self):
-                last = self.sql[-1]
-                if "pg_get_functiondef(to_regprocedure(%(f)s))" in last:
-                    return self.member_row
-                if "relrowsecurity" in last:
+                if "relrowsecurity" in self.sql[-1]:
                     return None
                 return [None]
-        good = Cur((W.MEMBER_HIDDEN_SUMMARY_DEF_MD5, True))
+        old_md5 = W.MEMBER_HIDDEN_SUMMARY_ACCEPTED[OLD_MH_SIG]
+        good = Cur([(OLD_MH_SIG, old_md5, True)])
         live = W.read_pins(good)
-        self.assertEqual(live["member_hidden"], {"md5": W.MEMBER_HIDDEN_SUMMARY_DEF_MD5, "predicates": True})
-        idx = [i for i, s in enumerate(good.sql) if "pg_get_functiondef(to_regprocedure(%(f)s))" in s]
+        self.assertEqual(live["member_hidden"], [[OLD_MH_SIG, old_md5, True]])
+        idx = [i for i, s in enumerate(good.sql) if s == W.MEMBER_HIDDEN_SUMMARY_SQL]
         self.assertEqual(len(idx), 1)
-        self.assertEqual(good.params[idx[0]], {"f": "matrix_map.fetch_samples_with_hidden_summary(jsonb)",
-                                               "p1": "AND d.release_control_ref IS NULL",
+        self.assertEqual(good.params[idx[0]], {"p1": "AND d.release_control_ref IS NULL",
                                                "p2": "AND d2.release_control_ref IS NULL"})
-        sql = " ".join(good.sql[idx[0]].split())
+        sql = " ".join(W.MEMBER_HIDDEN_SUMMARY_SQL.split())
         self.assertIn("md5(f.d)", sql)
         self.assertIn("position(%(p1)s IN f.d) > 0 AND position(%(p2)s IN f.d) > 0", sql)
-        self.assertNotIn("PIN_MISMATCH matrix_map.fetch_samples_with_hidden_summary(jsonb) (member-hidden",
-                         " ".join(W.check_pins(live)))
-        for row in ((W.MEMBER_HIDDEN_SUMMARY_DEF_MD5, False), ("0" * 32, True), (None, None)):
-            with self.subTest(row=row):
-                bad = W.read_pins(Cur(row))
-                self.assertEqual(bad["member_hidden"], {"md5": row[0], "predicates": row[1]})
-                self.assertIn(f"PIN_MISMATCH {W.MEMBER_HIDDEN_SUMMARY_SIG} (member-hidden suppression md5 / predicates)",
-                              W.check_pins(bad))
+        self.assertIn("n.nspname = 'matrix_map' AND p.proname = 'fetch_samples_with_hidden_summary'", sql)
+        self.assertNotIn("(member-hidden", " ".join(W.check_pins(live)))
+        for rows in ([(OLD_MH_SIG, old_md5, False)], [(OLD_MH_SIG, "0" * 32, True)], []):
+            with self.subTest(rows=rows):
+                bad = W.read_pins(Cur(rows))
+                self.assertEqual(bad["member_hidden"], [list(r) for r in rows])
+                self.assertIn(f"PIN_MISMATCH {W.MEMBER_HIDDEN_SUMMARY_NAME} (member-hidden suppression signature / md5 "
+                              "/ predicates)", W.check_pins(bad))
 
     def test_manifest_file_must_be_canonical(self):
         fx = Fx()
@@ -1062,7 +1092,7 @@ class GuardRegression(unittest.TestCase):
         fx = Fx()
         perm = fx.permission()
         self.assertEqual(fx.plan(perm).write_refusals, [])
-        fx.snap_doc["member_hidden_md5"] = "0" * 32
+        fx.snap_doc["member_hidden"] = [[OLD_MH_SIG, "0" * 32, True]]
         self.assertEqual([w["code"] for w in fx.plan(perm).write_refusals], [P.MEMBER_HIDDEN_SUPPRESSION_ABSENT])
         fx = Fx()
         perm = fx.permission()
@@ -1264,7 +1294,7 @@ class ApplyPath(unittest.TestCase):
         """Review Leg1a G2 r5 P3-1: the post-commit replay must carry NO write-time refusal. Here the replay counts all
         match but the member-hidden suppression is gone after COMMIT (a visibility refusal): STOP, never ok."""
         _replay_state(self.fx, self.plan)
-        self.fx.snap_doc["member_hidden_md5"] = "0" * 32
+        self.fx.snap_doc["member_hidden"] = [[OLD_MH_SIG, "0" * 32, True]]
         after = self.fx.snap()
         replay = P.build_plan(self.inter, self.s, self.man, after, overlap_raw=self.ov, binding_raw=self.bd,
                               permission_raw=pathlib.Path(self.path).read_bytes())

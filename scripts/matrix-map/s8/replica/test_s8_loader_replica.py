@@ -191,15 +191,24 @@ class LoaderReplicaTests(unittest.TestCase):
 
     def test_7_suppression_pinned_to_exact_definition(self):
         # luna M2 P2: predicate text kept only in a comment must not satisfy the preflight.
-        from s8_aquatic_load import MEMBER_HIDDEN_SUMMARY_DEF_MD5
+        # Group 4a: the suite runs before (jsonb) and, with run_s8_replica_suite --after-group4a, after
+        # (jsonb, boolean) the hide-empty-samples migration; the live overload must be that state's reviewed pair.
+        from s8_aquatic_load import MEMBER_HIDDEN_SUMMARY_ACCEPTED as accepted
+        expected_sig = ("matrix_map.fetch_samples_with_hidden_summary(jsonb, boolean)"
+                        if getattr(rep, "_group4a_installed", False)
+                        else "matrix_map.fetch_samples_with_hidden_summary(jsonb)")
         conn = self.connect()
         conn.autocommit = True
         with conn.cursor() as cur:
-            cur.execute("SELECT pg_get_functiondef('matrix_map.fetch_samples_with_hidden_summary(jsonb)'::regprocedure)")
-            original = cur.fetchone()[0]
+            cur.execute("SELECT p.oid::regprocedure::text, pg_get_functiondef(p.oid) FROM pg_proc p"
+                        " JOIN pg_namespace n ON n.oid = p.pronamespace"
+                        " WHERE n.nspname = 'matrix_map' AND p.proname = 'fetch_samples_with_hidden_summary'")
+            rows = cur.fetchall()
+            self.assertEqual(len(rows), 1, "exactly one overload")
+            original = rows[0][1]
             cur.execute("SELECT md5(%s)", (original,))
-            self.assertEqual(cur.fetchone()[0], MEMBER_HIDDEN_SUMMARY_DEF_MD5,
-                             "loader pin must equal the reviewed SECTION 7 definition")
+            self.assertEqual(cur.fetchone()[0], accepted[expected_sig],
+                             "loader pin must equal the reviewed definition for this state")
             weakened = original.replace("AND d.release_control_ref IS NULL",
                                         "/* AND d.release_control_ref IS NULL */", 1)
             self.assertNotEqual(weakened, original)

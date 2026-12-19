@@ -38,6 +38,11 @@ ROOT = pathlib.Path(__file__).resolve().parents[4]
 # RETAINED_MIGRATION_PATH overrides the file (mutation testing of the replica suite against a modified copy).
 RETAINED_MIGRATION = pathlib.Path(os.environ.get("RETAINED_MIGRATION_PATH") or ROOT / "supabase" / "migrations"
                                   / "20261217120000_matrix_map_retained_cohort_generalization.sql")
+# Group 4a: verbatim copy of supabase/migrations/20261219120000_matrix_map_hide_empty_samples.sql (that PR is separate
+# and not yet merged or applied). Applied after the retained migration only with --after-group4a, so the loaders are
+# exercised against the exact new member-hidden summary definition as well as the current one.
+GROUP4A_MIGRATION = (ROOT / "scripts" / "matrix-map" / "s8" / "replica" / "fixtures"
+                     / "group4a_20261219120000_matrix_map_hide_empty_samples.sql")
 
 
 def _raw_docker(args: list[str], check: bool, timeout: float | None = None) -> subprocess.CompletedProcess:
@@ -141,3 +146,22 @@ def install_retained_after_n1(rep, path: pathlib.Path = RETAINED_MIGRATION, chec
 
     rep.apply_n1_migration = patched
     rep._retained_after_n1_installed = True
+
+
+def install_group4a_after_retained(rep, path: pathlib.Path = GROUP4A_MIGRATION) -> None:
+    """After the retained migration (install_retained_after_n1 must run first), also apply the group 4a migration, so
+    the suite runs against fetch_samples_with_hidden_summary(jsonb, boolean). Sets rep._group4a_installed."""
+    if not getattr(rep, "_retained_after_n1_installed", False):
+        raise RuntimeError("install_group4a_after_retained needs install_retained_after_n1 first")
+    if getattr(rep, "_group4a_installed", False):
+        return
+    original = rep.apply_n1_migration
+    text = path.read_text(encoding="utf-8")
+
+    def patched(cur) -> None:
+        original(cur)
+        if rep.N1_MIGRATION is not None:
+            cur.execute(text)
+
+    rep.apply_n1_migration = patched
+    rep._group4a_installed = True

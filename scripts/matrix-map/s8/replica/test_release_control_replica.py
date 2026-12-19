@@ -1283,9 +1283,16 @@ class ReadRpcTests(Base):
         # Aquatic response: held (release-controlled) DRAs are suppressed from the member hidden summary,
         # while ordinary private DRAs are still counted exactly as before.
         self.assertNotIn(dra, mem_samples["hidden_dra_ids"])
-        self.assertIn(ORD_DRA, mem_samples["hidden_dra_ids"])
-        self.assertEqual(mem_samples["hidden_sample_count"], 1)   # the ordinary located sample only
-        self.assertEqual(mem_samples["hidden_dra_count"], 1)
+        if globals().get("_group4a_installed", False):
+            # run_s8_replica_suite --after-group4a: the ordinary located sample has no measurement and no source
+            # position, so the group 4a RPC excludes it from the member hidden summary (MEMBER-HIDDEN-COUNT=EXCLUDE-EMPTY).
+            self.assertNotIn(ORD_DRA, mem_samples["hidden_dra_ids"])
+            self.assertEqual(mem_samples["hidden_sample_count"], 0)
+            self.assertEqual(mem_samples["hidden_dra_count"], 0)
+        else:
+            self.assertIn(ORD_DRA, mem_samples["hidden_dra_ids"])
+            self.assertEqual(mem_samples["hidden_sample_count"], 1)   # the ordinary located sample only
+            self.assertEqual(mem_samples["hidden_dra_count"], 1)
         self.assertEqual(adm_samples["hidden_sample_count"], 0)
         self.assertEqual(adm_samples["hidden_dra_ids"], [])
         # existing measurements RPC returns the S8 bound for admin with a null tier

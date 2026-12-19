@@ -5,8 +5,11 @@ The S8 files are imported read-only and never edited. Local Docker only; synthet
 
 --checks-only applies the retained migration WITHOUT its coverage-RPC section (diagnostic attribution only).
 
+--after-group4a also applies the group 4a migration (fixture copy) after the retained migration, so the suite runs
+against fetch_samples_with_hidden_summary(jsonb, boolean) instead of (jsonb).
+
 Usage:  <venv python> -I -B scripts/matrix-map/retained/replica/run_s8_replica_suite.py <suite_module>
-            [--baseline | --checks-only]
+            [--baseline | --checks-only | --after-group4a]
         e.g. test_source_positions_replica
 """
 from __future__ import annotations
@@ -35,13 +38,21 @@ def main(argv: list[str]) -> int:
         return 64
     baseline = "--baseline" in argv[1:]
     checks_only = "--checks-only" in argv[1:]
+    after_group4a = "--after-group4a" in argv[1:]
+    if after_group4a and (baseline or checks_only):
+        sys.stderr.write("--after-group4a cannot be combined with --baseline or --checks-only\n")
+        return 64
     tmpfs.install(rep)
     if not baseline:
         tmpfs.install_retained_after_n1(rep, checks_only=checks_only)
+    if after_group4a:
+        tmpfs.install_group4a_after_retained(rep)
     module = rep if argv[0] == "test_release_control_replica" else importlib.import_module(argv[0])
-    mode = ("baseline" if baseline else "checks-only" if checks_only else "post-retained")
+    mode = ("baseline" if baseline else "checks-only" if checks_only
+            else "post-group4a" if after_group4a else "post-retained")
     sys.stderr.write(f"suite {argv[0]} mode {mode} (baseline = M + N1; post-retained = M + N1 + 20261217120000; "
-                     "checks-only = post-retained without its coverage-RPC section)\n")
+                     "checks-only = post-retained without its coverage-RPC section; "
+                     "post-group4a = post-retained + 20261219120000 fixture)\n")
     result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromModule(module))
     sys.stderr.write(f"containers started: {', '.join(tmpfs.STARTED) or '(none)'}\n")
     sys.stderr.write(f"RESULT suite={argv[0]} mode={mode} "

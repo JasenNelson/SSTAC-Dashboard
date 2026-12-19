@@ -81,14 +81,38 @@ class PostCommitReadbackError(RuntimeError):
     """The load COMMITTED but the post-commit readback failed or mismatched: STOP and report."""
 
 
-# Unchanged S8 machinery (C4): md5 of pg_get_functiondef(matrix_map.fetch_samples_with_hidden_summary(jsonb)) as the
-# reviewed S8 migration SECTION 7 defines it (same value as s8_aquatic_load.MEMBER_HIDDEN_SUMMARY_DEF_MD5; a unit test
-# keeps them equal).
-MEMBER_HIDDEN_SUMMARY_DEF_MD5 = "809ddce47f5934fefef5b469fea727ac"
+# S8 machinery (C4): the reviewed (signature -> md5 of pg_get_functiondef) pairs of
+# matrix_map.fetch_samples_with_hidden_summary, identical to s8_aquatic_load.MEMBER_HIDDEN_SUMMARY_ACCEPTED (a unit test
+# keeps them equal): (jsonb) = S8 migration SECTION 7, live today; (jsonb, boolean) = group 4a migration
+# 20261219120000 (not yet applied). Exactly one overload must exist and be one of these pairs; anything else fails closed.
 # Review Leg1a G2 r5 P3-1: the member-hidden suppression function is part of every pin read (before the locks, under
 # the locks and the FINAL read before COMMIT), with the same two release-control predicates the snapshot checks.
-MEMBER_HIDDEN_SUMMARY_SIG = "matrix_map.fetch_samples_with_hidden_summary(jsonb)"
+MEMBER_HIDDEN_SUMMARY_NAME = "matrix_map.fetch_samples_with_hidden_summary"
+MEMBER_HIDDEN_SUMMARY_ACCEPTED = {
+    "matrix_map.fetch_samples_with_hidden_summary(jsonb)": "809ddce47f5934fefef5b469fea727ac",
+    "matrix_map.fetch_samples_with_hidden_summary(jsonb, boolean)": "1265357a7beb9a9f14759eaeeca9a284",
+}
 MEMBER_HIDDEN_PREDICATES = ("AND d.release_control_ref IS NULL", "AND d2.release_control_ref IS NULL")
+# Every overload of the function, as (signature, md5 of the definition, both predicates present).
+MEMBER_HIDDEN_SUMMARY_SQL = """SELECT f.sig, md5(f.d), position(%(p1)s IN f.d) > 0 AND position(%(p2)s IN f.d) > 0
+  FROM (SELECT n.nspname || '.' || p.proname || '(' || oidvectortypes(p.proargtypes) || ')' AS sig,
+               pg_get_functiondef(p.oid) AS d
+          FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = 'matrix_map' AND p.proname = 'fetch_samples_with_hidden_summary') f
+ ORDER BY f.sig"""
+
+
+def member_hidden_suppressed(rows) -> bool:
+    """True only when exactly one overload exists and it is a reviewed (signature, definition md5) pair that carries
+    both release-control predicates. Fail closed on everything else."""
+    rows = [list(r) for r in (rows or [])]
+    if len(rows) != 1 or len(rows[0]) != 3:
+        return False
+    sig, md5_, predicates = rows[0]
+    want = MEMBER_HIDDEN_SUMMARY_ACCEPTED.get(sig)
+    return want is not None and md5_ == want and predicates is True
+
+
 LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtextextended('matrix_map.release_control:' || %s::text, 0))"
 # Review G2 r4 P2-3(b): the migration applier (apply_retained_migration.py, APPLY and ROLLBACK modes) holds a SESSION
 # advisory lock on this key from connect to close. Apply takes a TRANSACTION-scoped try-lock on the SAME key (session-
@@ -244,11 +268,13 @@ SNAPSHOT_SQL = """SELECT jsonb_build_object(
   'unlocated_total', (SELECT count(*) FROM matrix_map.samples s WHERE s.coordinate_state = 'unlocated'
             AND NOT (s.source_dra_id IS NOT DISTINCT FROM %(dra)s::uuid
                      AND starts_with(coalesce(s.source_station_key, ''), %(nsc)s))),
-  'member_hidden_md5', (SELECT md5(pg_get_functiondef(
-            'matrix_map.fetch_samples_with_hidden_summary(jsonb)'::regprocedure))),
-  'member_hidden_predicates', (SELECT position('AND d.release_control_ref IS NULL' IN f.d) > 0
-            AND position('AND d2.release_control_ref IS NULL' IN f.d) > 0
-          FROM (SELECT pg_get_functiondef('matrix_map.fetch_samples_with_hidden_summary(jsonb)'::regprocedure) AS d) f),
+  'member_hidden', (SELECT coalesce(jsonb_agg(jsonb_build_array(f.sig, md5(f.d),
+            position('AND d.release_control_ref IS NULL' IN f.d) > 0
+            AND position('AND d2.release_control_ref IS NULL' IN f.d) > 0) ORDER BY f.sig), '[]'::jsonb)
+          FROM (SELECT n.nspname || '.' || p.proname || '(' || oidvectortypes(p.proargtypes) || ')' AS sig,
+                       pg_get_functiondef(p.oid) AS d
+                  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                 WHERE n.nspname = 'matrix_map' AND p.proname = 'fetch_samples_with_hidden_summary') f),
   'constraints', (SELECT coalesce(jsonb_object_agg(c.relname || '.' || con.conname, pg_get_constraintdef(con.oid)),
             '{}'::jsonb)
           FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid
@@ -321,7 +347,7 @@ def snapshot_from_dict(doc: dict, manifest: dict) -> "P.Snapshot":
                   "station_id": r[5], "dra_id": r[6], "display_name": r[7]} for r in doc["site_rows"]]
     site_samples = [{"station_id": r[0], "dates": list(r[1]), "dra_id": r[2], "display_name": r[3]}
                     for r in doc["site_samples"]]
-    suppressed = doc.get("member_hidden_md5") == MEMBER_HIDDEN_SUMMARY_DEF_MD5 and doc.get("member_hidden_predicates") is True
+    suppressed = member_hidden_suppressed(doc.get("member_hidden"))
     return P.Snapshot(
         dra=doc["dra"], active_grants_on_dra=int(doc["active_grants"]), dra_foreign_rows=int(doc["foreign_rows"]),
         substances={k: r["id"] for k, r in subs.items()}, substance_rows=subs,
@@ -329,7 +355,7 @@ def snapshot_from_dict(doc: dict, manifest: dict) -> "P.Snapshot":
         existing_positions=positions, other_dra_keys=other, site_rows=site_rows, site_samples=site_samples,
         located_visible_total=int(doc["located_visible_total"]), unlocated_total=int(doc["unlocated_total"]),
         member_hidden_suppressed=suppressed, schema_generalized=_schema_generalized(doc.get("constraints") or {}),
-        facts={"server_version": doc.get("server_version"), "member_hidden_md5": doc.get("member_hidden_md5"),
+        facts={"server_version": doc.get("server_version"), "member_hidden": doc.get("member_hidden"),
                "constraints": doc.get("constraints")})
 
 
@@ -374,12 +400,9 @@ def read_pins(cur) -> dict:
                           has_function_privilege('anon', %(f)s, 'EXECUTE'),
                           has_function_privilege('service_role', %(f)s, 'EXECUTE')] END""", {"f": sig})
         rpcs[sig] = cur.fetchone()[0]
-    cur.execute("""SELECT md5(f.d), position(%(p1)s IN f.d) > 0 AND position(%(p2)s IN f.d) > 0
-                   FROM (SELECT CASE WHEN to_regprocedure(%(f)s) IS NULL THEN NULL
-                                ELSE pg_get_functiondef(to_regprocedure(%(f)s)) END AS d) f""",
-                {"f": MEMBER_HIDDEN_SUMMARY_SIG, "p1": MEMBER_HIDDEN_PREDICATES[0], "p2": MEMBER_HIDDEN_PREDICATES[1]})
-    mh = cur.fetchone()
-    return {"functions": functions, "member_hidden": {"md5": mh[0], "predicates": mh[1]},
+    cur.execute(MEMBER_HIDDEN_SUMMARY_SQL, {"p1": MEMBER_HIDDEN_PREDICATES[0], "p2": MEMBER_HIDDEN_PREDICATES[1]})
+    mh = [list(r) for r in cur.fetchall()]
+    return {"functions": functions, "member_hidden": mh,
             "constraints": {f"{t}.{n}": cons.get(f"{t}.{n}") for t, n in sorted(RETAINED_CONSTRAINT_DEF_MD5)},
             "triggers": {f"{t}.{n}": trig.get(f"{t}.{n}") for t, n in sorted(RETAINED_TRIGGER_DEF_MD5)},
             "source_positions_security": rls, "coverage_rpc_execute": rpcs}
@@ -394,8 +417,8 @@ def check_pins(live: dict) -> list[str]:
             out.append(f"PIN_NOT_RECORDED {sig}")
         elif got.get("md5") != want or got.get("owner") != "matrix_map_owner":
             out.append(f"PIN_MISMATCH {sig}")
-    if live.get("member_hidden") != {"md5": MEMBER_HIDDEN_SUMMARY_DEF_MD5, "predicates": True}:
-        out.append(f"PIN_MISMATCH {MEMBER_HIDDEN_SUMMARY_SIG} (member-hidden suppression md5 / predicates)")
+    if not member_hidden_suppressed(live.get("member_hidden")):
+        out.append(f"PIN_MISMATCH {MEMBER_HIDDEN_SUMMARY_NAME} (member-hidden suppression signature / md5 / predicates)")
     for (t, n), want in sorted(RETAINED_CONSTRAINT_DEF_MD5.items()):
         if want is None:
             out.append(f"PIN_NOT_RECORDED {t}.{n}")
