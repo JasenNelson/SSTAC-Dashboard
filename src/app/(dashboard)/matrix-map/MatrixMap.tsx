@@ -1692,21 +1692,6 @@ export function MatrixMap({
         </div>
       )}
 
-      {/* Group 4a: admin-only switch for stations that have no measurement and no source position. */}
-      {canIncludeEmpty && emptySamplesRpcLive && (
-        <label
-          data-testid="matrix-map-include-empty-toggle"
-          className="absolute bottom-16 left-4 z-[1000] flex items-center gap-2 bg-white/95 dark:bg-slate-800/95 border border-slate-200 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 px-3 py-1.5 rounded-lg shadow"
-        >
-          <input
-            type="checkbox"
-            checked={includeEmptySamples}
-            onChange={(e) => setIncludeEmptySamples(e.target.checked)}
-          />
-          Show stations without data (admin)
-        </label>
-      )}
-
       {/* bbox-lane Stage 2: capped-overview / truncated hint. The RPC caps every
           response (incl. the province-wide null-bbox overview), so when more
           samples exist than were returned, prompt the user to zoom in. */}
@@ -1909,8 +1894,88 @@ export function MatrixMap({
           it is now collapsible: collapsed by default on mobile, open by
           default at md:+ (legendExpanded, set from a matchMedia read on
           mount). */}
+      {/* Left overlay column (H3 usability fix, 2026-12-19). ONE positioned wrapper owns placement and
+          stacking for the left-hand controls: the sample-count header at the top and the bottom-left control
+          stack (admin "stations without data" switch, then the classification legend) at the bottom, all in
+          normal flow. Previously the header, the switch and the legend were each absolute-positioned at the
+          same z-index, so the open legend covered the switch (1600x1000) and, on short viewports, the header
+          covered it (1366x657). Now an expanded legend pushes the switch up and the column keeps the switch
+          below the header. Every control keeps its natural size; when the column's content is taller than the
+          map (e.g. a phone in landscape) the column itself scrolls instead of anything overlapping or being
+          clipped. The column is pointer-events-none so its empty middle never blocks map panning; the header and
+          the bottom stack re-enable pointer events (the stack as a whole, and the header-to-stack spacing is the
+          stack's own padding), so a wheel/touch scroll over the controls never falls through a gap to the map
+          while the column scrolls (codex luna R3).
+          DOM order = visual order = focus order: header, switch, legend. */}
+      <div
+        data-testid="matrix-map-left-column"
+        className="pointer-events-none absolute inset-y-4 left-4 z-[1000] flex max-w-[calc(100%-2rem)] flex-col items-start justify-between overflow-y-auto overscroll-contain"
+      >
+      {/* Sample count header -- decision #13: "Surveyed only" now lives
+          here, next to the counts/provenance it directly affects, as an
+          always-visible filter chip (not buried in the collapsible legend). */}
+      <div className="pointer-events-auto shrink-0 bg-white dark:bg-slate-800 rounded-lg shadow-lg px-4 py-3 border border-slate-200 dark:border-slate-700">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 bg-blue-100 dark:bg-blue-900/40 rounded-full flex items-center justify-center">
+            <MapPin className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+          </div>
+          <div>
+            <p className="text-lg font-bold text-slate-800 dark:text-slate-100">{sampleCount}</p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {activeMapFilters ? `${allSamples.length} loaded` : `${sampleCount === 1 ? 'Sample' : 'Samples'} loaded`}
+            </p>
+          </div>
+        </div>
+        <label className="mt-2 flex min-h-[44px] items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+          <input
+            type="checkbox"
+            checked={filterState.surveyed_only}
+            onChange={(e) => setFilterState({ surveyed_only: e.target.checked })}
+            className="h-4 w-4 rounded border-slate-300 dark:border-slate-600"
+            aria-label="Show surveyed locations only"
+          />
+          Surveyed only
+        </label>
+        {/* Source: dashboard_data_truth_map_run_2026_07_11 (province-wide DRA/sample audit, 2026-07-11). */}
+        {/* Static by design -- see T17 spec for why this is not computed from the loaded sample set. */}
+        <p className="mt-1.5 max-w-[220px] text-[10px] leading-snug text-slate-400 dark:text-slate-500">
+          Most plotted locations (~98.5%) are approximate BC CSR site centroids, not surveyed sediment
+          coordinates. See marker outline / legend for per-point provenance.
+        </p>
+        {siteAggregateData.site_count > 0 && (
+          <p className="mt-1 max-w-[220px] text-[10px] leading-snug text-teal-700 dark:text-teal-300">
+            {filterState.surveyed_only
+              ? 'Site aggregates hidden by Surveyed only.'
+              : sampleFiltersActive
+                ? 'Site aggregates hidden by active filters.'
+                : siteAggregateData.sample_count_label
+                  ? `${visibleAggregateMarkers.length} site aggregates use ${siteAggregateData.sample_count_label} at centroid-site locations.`
+                  : `${visibleAggregateMarkers.length} site aggregates represent ${siteAggregateData.sample_count_total} total samples at centroid-site locations.`}
+          </p>
+        )}
+      </div>
+
+      <div
+        data-testid="matrix-map-bottom-left-controls"
+        className="pointer-events-auto flex shrink-0 flex-col items-start gap-2 pt-2"
+      >
+      {/* Group 4a: admin-only switch for stations that have no measurement and no source position. */}
+      {canIncludeEmpty && emptySamplesRpcLive && (
+        <label
+          data-testid="matrix-map-include-empty-toggle"
+          className="pointer-events-auto flex min-h-[44px] shrink-0 cursor-pointer items-center gap-2 bg-white/95 dark:bg-slate-800/95 border border-slate-200 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 px-3 py-1.5 rounded-lg shadow"
+        >
+          <input
+            type="checkbox"
+            className="h-4 w-4 shrink-0"
+            checked={includeEmptySamples}
+            onChange={(e) => setIncludeEmptySamples(e.target.checked)}
+          />
+          Show stations without data (admin)
+        </label>
+      )}
       <details
-        className="group absolute bottom-4 left-4 z-[1000] bg-white dark:bg-slate-800 rounded-lg shadow-lg p-3 border border-slate-200 dark:border-slate-700"
+        className="pointer-events-auto group shrink-0 bg-white dark:bg-slate-800 rounded-lg shadow-lg p-3 border border-slate-200 dark:border-slate-700"
         open={legendExpanded}
         onToggle={(e) => setLegendExpanded(e.currentTarget.open)}
       >
@@ -1954,49 +2019,7 @@ export function MatrixMap({
           )}
         </div>
       </details>
-
-      {/* Sample count header -- decision #13: "Surveyed only" now lives
-          here, next to the counts/provenance it directly affects, as an
-          always-visible filter chip (not buried in the collapsible legend). */}
-      <div className="absolute top-4 left-4 z-[1000] bg-white dark:bg-slate-800 rounded-lg shadow-lg px-4 py-3 border border-slate-200 dark:border-slate-700">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 bg-blue-100 dark:bg-blue-900/40 rounded-full flex items-center justify-center">
-            <MapPin className="w-5 h-5 text-blue-600 dark:text-blue-400" />
-          </div>
-          <div>
-            <p className="text-lg font-bold text-slate-800 dark:text-slate-100">{sampleCount}</p>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              {activeMapFilters ? `${allSamples.length} loaded` : `${sampleCount === 1 ? 'Sample' : 'Samples'} loaded`}
-            </p>
-          </div>
-        </div>
-        <label className="mt-2 flex min-h-[44px] items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
-          <input
-            type="checkbox"
-            checked={filterState.surveyed_only}
-            onChange={(e) => setFilterState({ surveyed_only: e.target.checked })}
-            className="h-4 w-4 rounded border-slate-300 dark:border-slate-600"
-            aria-label="Show surveyed locations only"
-          />
-          Surveyed only
-        </label>
-        {/* Source: dashboard_data_truth_map_run_2026_07_11 (province-wide DRA/sample audit, 2026-07-11). */}
-        {/* Static by design -- see T17 spec for why this is not computed from the loaded sample set. */}
-        <p className="mt-1.5 max-w-[220px] text-[10px] leading-snug text-slate-400 dark:text-slate-500">
-          Most plotted locations (~98.5%) are approximate BC CSR site centroids, not surveyed sediment
-          coordinates. See marker outline / legend for per-point provenance.
-        </p>
-        {siteAggregateData.site_count > 0 && (
-          <p className="mt-1 max-w-[220px] text-[10px] leading-snug text-teal-700 dark:text-teal-300">
-            {filterState.surveyed_only
-              ? 'Site aggregates hidden by Surveyed only.'
-              : sampleFiltersActive
-                ? 'Site aggregates hidden by active filters.'
-                : siteAggregateData.sample_count_label
-                  ? `${visibleAggregateMarkers.length} site aggregates use ${siteAggregateData.sample_count_label} at centroid-site locations.`
-                  : `${visibleAggregateMarkers.length} site aggregates represent ${siteAggregateData.sample_count_total} total samples at centroid-site locations.`}
-          </p>
-        )}
+      </div>
       </div>
 
       {/* Clickable Sample List */}

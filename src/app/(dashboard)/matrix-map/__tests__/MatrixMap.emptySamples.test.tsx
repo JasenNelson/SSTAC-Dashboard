@@ -108,6 +108,44 @@ describe('MatrixMap group 4a include-empty switch', () => {
     expect(useMatrixMapEmptySamplesStore.getState().includeEmptySamples).toBe(true);
   });
 
+  // H3 usability fix (2026-12-19): on production the open legend (separately absolute-positioned at the
+  // same z-index) covered the switch, so admins could see it but not click it; on short viewports the header
+  // did. The header, the switch and the legend now live in ONE positioned left column and are in normal flow
+  // inside it. The browser-level hit test is
+  // e2e/matrix-map-bottom-left-controls.spec.ts; this pins the structure.
+  it('shares one left column with the header and the legend, switch between them, nothing positioned inside', async () => {
+    adminMock.isAdmin = true;
+    await renderMap(NEW_RPC_DATA);
+    const label = await screen.findByTestId('matrix-map-include-empty-toggle');
+    const summary = screen.getByTestId('matrix-map-legend-summary');
+    const column = screen.getByTestId('matrix-map-left-column');
+    const stack = screen.getByTestId('matrix-map-bottom-left-controls');
+    const legend = summary.closest('details') as HTMLElement;
+    const header = screen.getByText(/Samples? loaded/).closest('[data-testid="matrix-map-left-column"] > *') as HTMLElement;
+    // one wrapper owns placement and stacking; everything inside is in normal flow
+    expect(stack.parentElement).toBe(column);
+    expect(header.parentElement).toBe(column);
+    expect(label.parentElement).toBe(stack);
+    expect(legend.parentElement).toBe(stack);
+    expect(column.className).toMatch(/\babsolute\b/);
+    expect(column.className).toMatch(/z-\[1000\]/);
+    expect(column.className).toMatch(/\bflex-col\b/);
+    for (const el of [header, stack, label, legend]) {
+      expect(el.className).not.toMatch(/\b(absolute|fixed)\b/);
+      expect(el.className).not.toMatch(/\bz-/);
+    }
+    for (const el of [header, stack, label, legend]) expect(el.className).toMatch(/pointer-events-auto/);
+    expect(column.className).toMatch(/pointer-events-none/);
+    // every control keeps its natural size; when height runs out the column itself scrolls
+    expect(column.className).toMatch(/overflow-y-auto/);
+    for (const el of [header, stack, label, legend]) expect(el.className).toMatch(/shrink-0/);
+    // visual order = DOM order = keyboard order: header, switch, legend
+    expect(header.compareDocumentPosition(label) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(label.compareDocumentPosition(legend) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // 44px minimum target for the switch
+    expect(label.className).toMatch(/min-h-\[44px\]/);
+  });
+
   it('turns itself off when the map unmounts', async () => {
     adminMock.isAdmin = true;
     const { unmount } = await renderMap();

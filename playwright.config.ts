@@ -155,7 +155,10 @@ export default defineConfig({
             name: 'chromium-admin-auth',
             use: { ...devices['Desktop Chrome'], storageState: adminAuthState },
             dependencies: ['setup-admin'],
-            testMatch: /admin-tier-rbac\.spec\.ts/,
+            // matrix-map-bottom-left-controls added (H3 usability fix, 2026-12-19): the admin-only
+            // "stations without data" switch hit-test needs the admin session; an unmatched spec
+            // would silently not run here.
+            testMatch: /(admin-tier-rbac|matrix-map-bottom-left-controls)\.spec\.ts/,
           },
         ]
       : []),
