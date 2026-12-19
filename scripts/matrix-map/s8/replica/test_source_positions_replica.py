@@ -427,8 +427,14 @@ class LoaderTests(unittest.TestCase):
         before = scalar("SELECT count(*) FROM matrix_map.measurements")
         out = run_old_loader(e, m)
         self.assertFalse(out["ok"], out)
-        self.assertEqual(out["pgcode"], "23514")
-        self.assertIn("no MEASURED source position", out["error"])
+        if getattr(rep, "_group4a_installed", False):
+            # run_s8_replica_suite --after-group4a: the pre-N1 loader resolves the dropped
+            # fetch_samples_with_hidden_summary(jsonb) and is refused earlier, before any write.
+            self.assertEqual(out["pgcode"], "42883")
+            self.assertIn("fetch_samples_with_hidden_summary(jsonb)", out["error"])
+        else:
+            self.assertEqual(out["pgcode"], "23514")
+            self.assertIn("no MEASURED source position", out["error"])
         self.assertEqual(scalar("SELECT count(*) FROM matrix_map.dras WHERE id = %s", (DRA_OLDPOST,)), 0)
         self.assertEqual(scalar("SELECT count(*) FROM matrix_map.measurements"), before)
 

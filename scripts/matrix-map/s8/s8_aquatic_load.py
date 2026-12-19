@@ -69,11 +69,40 @@ class PostCommitReadbackError(RuntimeError):
     """The load COMMITTED but the post-commit readback failed or mismatched: STOP and report."""
 
 
-# md5 of pg_get_functiondef(matrix_map.fetch_samples_with_hidden_summary(jsonb)) exactly as the reviewed
-# migration SECTION 7 (S8_MEMBER_HIDDEN_SUMMARY_SUPPRESSION_V3) defines it. Pinning the whole definition,
-# not substrings, means a later edit that keeps the predicate text only in a comment or another branch
-# fails closed (luna M2 P2). Any reviewed change to SECTION 7 must update this pin and its replica test.
-MEMBER_HIDDEN_SUMMARY_DEF_MD5 = "809ddce47f5934fefef5b469fea727ac"
+# md5 of pg_get_functiondef for each REVIEWED definition of matrix_map.fetch_samples_with_hidden_summary, keyed by its
+# exact signature. Pinning the whole definition, not substrings, means a later edit that keeps the predicate text only
+# in a comment or another branch fails closed (luna M2 P2). Exactly one overload must exist and it must be one of these
+# pairs; anything else (an unknown signature or definition, both overloads at once, none) fails closed.
+#   (jsonb)          = migration 20261208120000 SECTION 7 (S8_MEMBER_HIDDEN_SUMMARY_SUPPRESSION_V3), live today.
+#   (jsonb, boolean) = migration 20261219120000_matrix_map_hide_empty_samples.sql (group 4a, not yet applied), which
+#                      keeps both release-control predicates verbatim; measured on the local replica (fixture copy).
+# Any further reviewed change to this function must add its pair here and in the retained loader (a unit test keeps
+# the two equal) together with a replica test.
+MEMBER_HIDDEN_SUMMARY_NAME = "matrix_map.fetch_samples_with_hidden_summary"
+MEMBER_HIDDEN_SUMMARY_ACCEPTED = {
+    "matrix_map.fetch_samples_with_hidden_summary(jsonb)": "809ddce47f5934fefef5b469fea727ac",
+    "matrix_map.fetch_samples_with_hidden_summary(jsonb, boolean)": "1265357a7beb9a9f14759eaeeca9a284",
+}
+MEMBER_HIDDEN_PREDICATES = ("AND d.release_control_ref IS NULL", "AND d2.release_control_ref IS NULL")
+# Every overload of the function, as (signature, md5 of the definition, both predicates present).
+MEMBER_HIDDEN_SUMMARY_SQL = """SELECT f.sig, md5(f.d), position(%(p1)s IN f.d) > 0 AND position(%(p2)s IN f.d) > 0
+  FROM (SELECT n.nspname || '.' || p.proname || '(' || oidvectortypes(p.proargtypes) || ')' AS sig,
+               pg_get_functiondef(p.oid) AS d
+          FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = 'matrix_map' AND p.proname = 'fetch_samples_with_hidden_summary') f
+ ORDER BY f.sig"""
+
+
+def member_hidden_suppressed(rows) -> bool:
+    """True only when exactly one overload exists and it is a reviewed (signature, definition md5) pair that carries
+    both release-control predicates. Fail closed on everything else."""
+    rows = [list(r) for r in (rows or [])]
+    if len(rows) != 1 or len(rows[0]) != 3:
+        return False
+    sig, md5_, predicates = rows[0]
+    want = MEMBER_HIDDEN_SUMMARY_ACCEPTED.get(sig)
+    return want is not None and md5_ == want and predicates is True
+
 
 LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtextextended('matrix_map.release_control:' || %s::text, 0))"
 
@@ -244,12 +273,8 @@ def read_snapshot(cur, manifest: dict, ns: str, lock: bool = False) -> Snapshot:
     verify_n1_objects(cur)  # N1: table present and every reviewed object pinned, before any planning read
     # Aquatic response: members must not see held S8 counts/ids. The live samples RPC must carry the
     # reviewed suppression (both member-only hidden queries exclude release-controlled DRAs).
-    cur.execute("""SELECT d, md5(d) FROM (SELECT pg_get_functiondef(
-                     'matrix_map.fetch_samples_with_hidden_summary(jsonb)'::regprocedure) AS d) f""")
-    fdef, fmd5 = cur.fetchone()
-    suppressed = (fmd5 == MEMBER_HIDDEN_SUMMARY_DEF_MD5
-                  and "AND d.release_control_ref IS NULL" in (fdef or "")
-                  and "AND d2.release_control_ref IS NULL" in (fdef or ""))
+    cur.execute(MEMBER_HIDDEN_SUMMARY_SQL, {"p1": MEMBER_HIDDEN_PREDICATES[0], "p2": MEMBER_HIDDEN_PREDICATES[1]})
+    suppressed = member_hidden_suppressed(cur.fetchall())
     cur.execute("""SELECT id::text, title, citation, site_id, bnrrm_doc_id, public, is_deleted,
                           release_control_ref, consumer_hold_ref, statistics_mode, release_caveat
                    FROM matrix_map.dras WHERE id = %s""", (dra_id,))

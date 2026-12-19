@@ -430,7 +430,11 @@ def hooked_apply(c: Container, cand: pathlib.Path, token: str, plan_sha: str, pe
 
 MIGRATION_KEY_SQL = f"hashtextextended('{W.MIGRATION_APPLY_LOCK_KEY}', 0)"
 DRIFT_FUNCTION = "matrix_map.dra_release_content_sha256(uuid)"
-MEMBER_HIDDEN_FUNCTION = W.MEMBER_HIDDEN_SUMMARY_SIG  # review Leg1a G2 r5 P3-1: covered by the final pin read too
+# review Leg1a G2 r5 P3-1: covered by the final pin read too. The rehearsal replica applies MIGRATIONS only (no group 4a
+# migration), so the live overload is the reviewed (jsonb) one; the drift check ALTERs it and expects the writer's
+# member-hidden PIN_MISMATCH (labelled by the function name, not a signature).
+MEMBER_HIDDEN_FUNCTION = "matrix_map.fetch_samples_with_hidden_summary(jsonb)"
+assert MEMBER_HIDDEN_FUNCTION in W.MEMBER_HIDDEN_SUMMARY_ACCEPTED
 
 
 def concurrency(c: Container, cand: pathlib.Path, token: str, plan_sha: str, perm: dict, dra_id: str) -> dict:
@@ -651,7 +655,7 @@ def prove(ev: dict, dra_id: str) -> dict:
         "final_pin_read_catches_late_member_hidden_drift": cc["final_read_drift_member_hidden"]["drift_committed"] is True
             and cc["final_read_drift_member_hidden"]["raised"].startswith(
                 "PlanError: preflight pins at the final check before COMMIT")
-            and f"PIN_MISMATCH {MEMBER_HIDDEN_FUNCTION} (member-hidden" in cc["final_read_drift_member_hidden"]["raised"]
+            and f"PIN_MISMATCH {W.MEMBER_HIDDEN_SUMMARY_NAME} (member-hidden" in cc["final_read_drift_member_hidden"]["raised"]
             and cc["final_read_drift_member_hidden"]["counts_unchanged"] is True
             and cc["final_read_drift_member_hidden"]["dra_rows"] == 0
             and cc["final_read_drift_member_hidden"]["pin_problems_after_restore"] == [],
