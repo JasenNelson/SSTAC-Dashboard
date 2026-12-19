@@ -27,7 +27,10 @@ Policy (owner-approved S8 ADMIN-ONLY STAGING path + Aquatic response, 2026-12-08
   * event identity binds source document + sample + lab + date + depth, never the station label alone;
   * no substance creation; analyte ids are source-local until an approved catalog mapping exists;
   * S8-to-S8 replay by key + provenance + content; non-S8 site matches held as review candidates;
-  * reconciliation: rows already loaded must be re-authorized by the current interchange.
+  * reconciliation: rows already loaded must be re-authorized by the current interchange;
+  * D1 (owner, 2026-12-19): an optional, mirrored disposition_scopes map lets one cumulative interchange carry S8
+    records (S8 origins, existing refs, byte-identical rows) and RETAINED-scope records (RETAINED_* origins, their own
+    release and coverage refs) on the same DRA; absent, nothing changes (see S8_SCOPE).
 """
 from __future__ import annotations
 
@@ -60,6 +63,17 @@ KINDS = ("MEASURED", "NOT_ANALYZED", "PRINTED_LESS_THAN")
 DEFERRED = "DEFERRED"
 # Aquatic refs carried in interchange approvals and mirrored (equal) in the manifest; null when absent.
 COVERAGE_REFS = ("d1_destination_ref", "na_record_permission_ref", "printed_threshold_representation_ref")
+# Owner decision D1 (route S, 2026-12-19): an OPTIONAL disposition-scope map, carried in interchange approvals and
+# mirrored (equal) in the manifest as "disposition_scopes". Absent: every check, plan, hash and write is unchanged.
+# Present: every record belongs to exactly one scope by its source table identity (source_position page + printed
+# table label); the S8 scope keeps ORIGINS and the existing single refs (staging_disposition.ref, the approvals
+# COVERAGE_REFS), so S8 rows plan and replay byte-identically; every other scope is a RETAINED scope with its own
+# release_disposition_ref (and optional COVERAGE_REFS) and admits only RETAINED_ORIGINS (allowed by the
+# source_origin CHECKs of migration 20261217120000).
+S8_SCOPE = "S8"
+RETAINED_ORIGINS = {"RETAINED_BATCH_REUSE", "RETAINED_DIRECT"}
+SCOPE_ID = re.compile(r"^[A-Z][A-Z0-9_]{0,31}\Z")
+RETAINED_SCOPE_KEYS = {"source_tables", "release_disposition_ref", *COVERAGE_REFS}
 NO_CATALOG_MAPPING = "NO_CATALOG_MAPPING"  # literal catalog_mapping_ref of a positions-only packet (14.1)
 # Aquatic location-evidence correction: the only accepted shape. The values come
 # from the hash-pinned file; nothing here is a literal list of stations or coordinates.
@@ -280,6 +294,8 @@ def validate_manifest(m: dict) -> None:
             raise PlanError("manifest: location_correction must be {sha256: 64 lowercase hex, ref: non-blank string}")
         if dra.get("site_id") is None:
             raise PlanError("manifest: a location_correction requires dra.site_id (the corrected site)")
+    if "disposition_scopes" in m:  # optional (D1); absent keeps this validation unchanged
+        _validate_scopes_shape(m["disposition_scopes"], "manifest.disposition_scopes")
 
 
 def validate_export(e: dict) -> None:
@@ -311,6 +327,11 @@ def validate_export(e: dict) -> None:
     if ap.get("b4") not in ("ESTABLISHED", "NOT_ESTABLISHED"):
         raise PlanError("interchange: approvals.b4 must be ESTABLISHED or NOT_ESTABLISHED")
     _validate_ref_shapes(ap, "interchange.approvals")
+    scope_table = None  # D1: (page, table label) -> disposition scope id; None when no scopes are declared
+    if "disposition_scopes" in ap:
+        _validate_scopes_shape(ap["disposition_scopes"], "interchange.approvals.disposition_scopes")
+        scope_table = _scope_table(e)
+    scopes_used: set[str] = set()
     src = _req(e, "source_document", "interchange")
     if not HEX64.match(str(_req(src, "sha256", "interchange.source_document"))):
         raise PlanError("interchange: source_document.sha256 must be 64 lowercase hex")
@@ -360,8 +381,9 @@ def validate_export(e: dict) -> None:
             raise PlanError(f"{ctx}: role must be one of {sorted(ROLES)}")
         if _req(r, "original_role", ctx) != ORIGINAL_ROLE[r["role"]]:
             raise PlanError(f"{ctx}: original_role must be {ORIGINAL_ROLE[r['role']]} for role {r['role']}")
-        if _req(r, "origin", ctx) not in ORIGINS:
-            raise PlanError(f"{ctx}: origin must be one of {sorted(ORIGINS)}")
+        allowed = ORIGINS if scope_table is None else ORIGINS | RETAINED_ORIGINS  # per scope: checked below
+        if _req(r, "origin", ctx) not in allowed:
+            raise PlanError(f"{ctx}: origin must be one of {sorted(allowed)}")
         for f in ("adjudication_ref", "analyte_id", "printed_analyte", "candidate_id", "candidate_input"):
             _req(r, f, ctx)
         if not isinstance(r.get("original_line_number"), int) or r["original_line_number"] < 1:
@@ -381,6 +403,13 @@ def validate_export(e: dict) -> None:
             if not _is_int(pos[f]) or pos[f] < 0:
                 raise PlanError(f"{ctx}: source_position.{f} must be an integer >= 0")
         _check_cell_and_labels(src["sha256"], r, cells, table_ids, page_labels, column_labels, ctx)
+        if scope_table is not None:
+            sid = _record_scope(r, scope_table)  # refuses a record whose source table is in no declared scope
+            scope_origins = ORIGINS if sid == S8_SCOPE else RETAINED_ORIGINS
+            if r["origin"] not in scope_origins:
+                raise PlanError(f"{ctx}: origin {r['origin']} is not allowed in disposition scope {sid} "
+                                f"(allowed: {sorted(scope_origins)})")
+            scopes_used.add(sid)
         if r["origin"] == "REUSED_S7":
             _req(r, "accepted_interpretation_input", ctx)
             if not HEX64.match(str(_req(r, "derivative_line_sha256", ctx))):
@@ -399,6 +428,10 @@ def validate_export(e: dict) -> None:
             raise PlanError(f"{ctx}: BOUND requires bound_kind LESS_THAN")
         if r["role"] == "POINT" and r.get("bound_kind"):
             raise PlanError(f"{ctx}: POINT must not carry bound_kind")
+    if scope_table is not None:
+        unused = sorted(set(ap["disposition_scopes"]) - scopes_used)
+        if unused:
+            raise PlanError(f"interchange: disposition scope(s) {unused} declared but carry no record (refused)")
 
 
 def _is_int(v: Any) -> bool:
@@ -410,6 +443,89 @@ def _validate_ref_shapes(obj: dict, ctx: str) -> None:
         v = obj.get(k)
         if v is not None and (not isinstance(v, str) or not v.strip()):
             raise PlanError(f"{ctx}: {k} must be a non-blank string or absent/null")
+
+
+def _validate_scopes_shape(scopes: Any, ctx: str) -> None:
+    """D1 shape of a disposition_scopes object (interchange approvals or manifest; the two must be equal). The S8 scope
+    names only its source tables (its refs stay the existing single-valued ones); a retained scope also names its own
+    non-blank release_disposition_ref and optional COVERAGE_REFS. Every (page, table) pair belongs to one scope."""
+    if not isinstance(scopes, dict) or S8_SCOPE not in scopes or len(scopes) < 2:
+        raise PlanError(f"{ctx}: must be an object with the {S8_SCOPE} scope and at least one retained scope")
+    seen: set[tuple] = set()
+    release_refs: dict[str, str] = {}  # normalized release ref -> retained scope id
+    for sid, s in scopes.items():
+        sctx = f"{ctx}.{_short(str(sid))}"
+        if not isinstance(sid, str) or not SCOPE_ID.match(sid):
+            raise PlanError(f"{sctx}: scope id must match {SCOPE_ID.pattern}")
+        if not isinstance(s, dict):
+            raise PlanError(f"{sctx}: must be an object")
+        if sid == S8_SCOPE:
+            if set(s) != {"source_tables"}:
+                raise PlanError(f"{sctx}: the {S8_SCOPE} scope names only source_tables (its refs are the existing "
+                                "staging_disposition.ref and approvals refs)")
+        else:
+            extra = sorted(set(s) - RETAINED_SCOPE_KEYS)
+            if extra:
+                raise PlanError(f"{sctx}: unknown field(s) {extra}")
+            ref = s.get("release_disposition_ref")
+            if not isinstance(ref, str) or not ref.strip():
+                raise PlanError(f"{sctx}: release_disposition_ref must be a non-blank string")
+            # Pairwise DISTINCT, as the retained permission contract requires of disposition refs
+            # (retained/PERMISSION_SCHEMA.md disposition_refs; retained_load_plan.py "must be distinct per scope"),
+            # compared without surrounding whitespace or case like the S8-ref check in validate_coverage_refs.
+            norm = ref.strip().casefold()
+            if norm in release_refs:
+                raise PlanError(f"{sctx}: release_disposition_ref is shared with scope {release_refs[norm]} "
+                                "(one ref per retained scope)")
+            release_refs[norm] = sid
+            _validate_ref_shapes(s, sctx)
+        tables = s.get("source_tables")
+        if not isinstance(tables, list) or not tables:
+            raise PlanError(f"{sctx}: source_tables must be a non-empty list")
+        for t in tables:
+            if (not isinstance(t, dict) or set(t) != {"page", "table"} or not _is_int(t["page"]) or t["page"] < 1
+                    or not isinstance(t["table"], str) or not t["table"].strip()):
+                raise PlanError(f"{sctx}: each source_tables entry must be {{page: integer >= 1, table: non-blank "
+                                "string}")
+            # Keyed like the N1 13.2 label rule (case and whitespace dropped), so two scopes can never claim the
+            # same printed table through a spelling variant.
+            key = (t["page"], _norm_label(t["table"]))
+            if key in seen:
+                raise PlanError(f"{sctx}: source table page {t['page']} is named twice (one scope per table)")
+            seen.add(key)
+
+
+def _scope_table(interchange: dict) -> "dict[tuple, str] | None":
+    """(page, printed table label) -> disposition scope id, from interchange approvals; None without scopes (D1)."""
+    scopes = interchange["approvals"].get("disposition_scopes")
+    if scopes is None:
+        return None
+    return {(t["page"], t["table"]): sid for sid, s in scopes.items() for t in s["source_tables"]}
+
+
+def _record_scope(record: dict, scope_table: dict) -> str:
+    pos = record["source_position"]
+    sid = scope_table.get((pos["page"], pos["table"]))
+    if sid is None:
+        raise PlanError(f"interchange.record {record['occurrence_id']}: source table on page {pos['page']} is in no "
+                        "declared disposition scope (refused)")
+    return sid
+
+
+def record_scope(record: dict, interchange: dict) -> tuple[str, dict]:
+    """(scope id, the object whose refs govern the record). Without scopes, or in the S8 scope: (S8, the interchange
+    approvals), i.e. exactly the existing single-valued refs, so S8 rows are unchanged. A retained scope: its own entry
+    (release_disposition_ref + optional COVERAGE_REFS). A record in no declared scope is refused."""
+    ap = interchange["approvals"]
+    table = _scope_table(interchange)
+    sid = S8_SCOPE if table is None else _record_scope(record, table)
+    return sid, (ap if sid == S8_SCOPE else ap["disposition_scopes"][sid])
+
+
+def release_disposition_ref(record: dict, interchange: dict, manifest: dict) -> str:
+    """S8 scope (or no scopes): manifest staging_disposition.ref, as before. Retained scope: that scope's own ref."""
+    sid, refs = record_scope(record, interchange)
+    return manifest["staging_disposition"]["ref"] if sid == S8_SCOPE else refs["release_disposition_ref"]
 
 
 def source_table_id(namespace: str, page: int, table_label: str) -> str:
@@ -482,14 +598,18 @@ def kind_of(record: dict, interchange: dict, manifest: dict, *, _deferrals: dict
     deferrals = _event_deferrals(interchange) if _deferrals is None else _deferrals
     if record["event_key"] in deferrals:
         return DEFERRED, deferrals[record["event_key"]]
-    ap = interchange["approvals"]
+    # D1: the record's own scope refs; without scopes (or in the S8 scope) exactly the approvals refs as before.
+    sid, ap = record_scope(record, interchange)
+    retained = sid != S8_SCOPE
     role = record["role"]
     if role == "NOT_ANALYZED":
         if ap.get("na_record_permission_ref"):
             return "NOT_ANALYZED", None
         return DEFERRED, "NA_PERMISSION_ABSENT"
     if role == "BOUND":
-        if bounds_authorized(interchange, manifest) if _bounds_ok is None else _bounds_ok:
+        # B4 (bound_semantics + approvals.b4) is the S8 scope's single value: it never makes a RETAINED-scope bound a
+        # measurement (fail closed; such a bound loads only as PRINTED_LESS_THAN under its own scope's ref).
+        if not retained and (bounds_authorized(interchange, manifest) if _bounds_ok is None else _bounds_ok):
             return "MEASURED", None
         if ap.get("printed_threshold_representation_ref"):
             return "PRINTED_LESS_THAN", None
@@ -532,6 +652,22 @@ def validate_coverage_refs(export: dict, manifest: dict) -> None:
             and not ap.get("d1_destination_ref"):
         raise PlanError("a NOT_ANALYZED or PRINTED_LESS_THAN permission requires approvals.d1_destination_ref "
                         "(source_positions accepted as the N1 destination)")
+    # D1 disposition scopes: mirrored exactly, like the single refs; nothing more is checked when both are absent.
+    if ("disposition_scopes" in ap) != ("disposition_scopes" in manifest) \
+            or ap.get("disposition_scopes") != manifest.get("disposition_scopes"):
+        raise PlanError("approvals.disposition_scopes does not match manifest.disposition_scopes (scope refs are "
+                        "carried in the interchange and mirrored in the manifest)")
+    for sid, s in (ap.get("disposition_scopes") or {}).items():
+        if sid == S8_SCOPE:
+            continue
+        if (s.get("na_record_permission_ref") or s.get("printed_threshold_representation_ref")) \
+                and not s.get("d1_destination_ref"):
+            raise PlanError(f"disposition scope {sid}: a NOT_ANALYZED or PRINTED_LESS_THAN permission requires the "
+                            "scope's own d1_destination_ref")
+        # Compared without surrounding whitespace or case, so a spelling variant of the S8 ref cannot pass as new.
+        if s["release_disposition_ref"].strip().casefold() == manifest["staging_disposition"]["ref"].strip().casefold():
+            raise PlanError(f"disposition scope {sid}: release_disposition_ref repeats the S8 staging_disposition.ref "
+                            "(a retained scope carries the ref Aquatic issues for it)")
 
 
 def validate_bindings(export: dict, manifest: dict) -> None:
@@ -906,7 +1042,6 @@ def build_plan(export: dict, export_sha256: str, manifest: dict, snap: Snapshot,
     create = _check_dra(manifest, snap)
 
     ns = export["source_document"]["sha256"]
-    disp_ref = manifest["staging_disposition"]["ref"]
     smap = manifest["substance_map"]
     display_keys = display_binding_keys(export, manifest)
     for k in display_keys:  # N1 12.5(c) / 13.3
@@ -921,6 +1056,9 @@ def build_plan(export: dict, export_sha256: str, manifest: dict, snap: Snapshot,
     inputs.update({k: ap.get(k) for k in COVERAGE_REFS})  # null when absent
     if "location_correction" in manifest:  # only when pinned: plans without a correction hash exactly as before
         inputs["location_correction_sha256"] = manifest["location_correction"]["sha256"]
+    if "disposition_scopes" in manifest:  # D1, only when declared: plans without scopes hash exactly as before
+        inputs["disposition_scopes"] = manifest["disposition_scopes"]
+        inputs["s8_release_disposition_ref"] = manifest["staging_disposition"]["ref"]  # S8 rows are checked against it
     plan = Plan(operation_key=manifest["operation_key"], namespace=ns, dra=manifest["dra"], create_dra=create,
                 inputs=inputs, substances={k: snap.substance_rows.get(k) for k in catalog_keys})
 
@@ -960,6 +1098,7 @@ def build_plan(export: dict, export_sha256: str, manifest: dict, snap: Snapshot,
         occ = f"{ns}:{r['occurrence_id']}"
         ev_key = r["event_key"]
         kind, reason = kind_of(r, export, manifest, _deferrals=deferrals, _bounds_ok=bounds_ok)
+        disp_ref = release_disposition_ref(r, export, manifest)  # D1: S8 scope / no scopes -> staging ref as before
         bind = binds.get(r["occurrence_id"])
         if r["role"] == "NOT_ANALYZED":
             plan.na_coverage.append(occ)  # every NA record, written or not (13.3)
@@ -1139,8 +1278,10 @@ def _invariant(cond: bool, what: str) -> None:
 
 def _assert_plan_invariants(plan: Plan) -> None:
     """Validator (plan 6a / Phase 3): defensive re-checks of the produced rows."""
+    scopes = plan.inputs.get("disposition_scopes")  # D1: present only when the operation declares scopes
+    origins = ORIGINS if scopes is None else ORIGINS | RETAINED_ORIGINS
     for m in plan.measurements:
-        _invariant(bool(m["source_occurrence_id"]) and m["source_origin"] in ORIGINS, "source key/origin")
+        _invariant(bool(m["source_occurrence_id"]) and m["source_origin"] in origins, "source key/origin")
         _invariant(bool(m["source_adjudication_ref"] and m["release_disposition_ref"]), "provenance refs")
         if m["censored"]:
             _invariant(m["qualifier"] == "<" and m["detection_limit"] == m["value"] and m["raw_value"] is None,
@@ -1192,3 +1333,25 @@ def _assert_plan_invariants(plan: Plan) -> None:
                            "MEASURED position equals its measurement (substance, event, provenance)")
         if p["substance_key"] is not None and not plan.substances.get(p["substance_key"]):
             raise PlanError(f"position substance {p['substance_key']} has no canonical catalog row in the snapshot")
+    if scopes is not None:
+        # D1: every written position (and, through the equality above, its measurement) carries an origin allowed in
+        # its own scope and exactly its scope's ref (S8: the staging ref). Independently of kind_of, a retained scope
+        # never holds a censored measurement (a bound measured under the S8 B4) or a PRINTED_LESS_THAN -> MEASURED
+        # lifecycle correction.
+        table = {(t["page"], t["table"]): sid for sid, s in scopes.items() for t in s["source_tables"]}
+        s8_ref = plan.inputs["s8_release_disposition_ref"]
+        updates = {p["source_occurrence_id"] for p in plan.positions_update}
+        for p in plan.positions + plan.positions_update:
+            sid = table.get((p["source_position"]["page"], p["source_position"]["table"]))
+            _invariant(sid is not None, "position in a declared disposition scope")
+            if sid == S8_SCOPE:
+                _invariant(p["source_origin"] in ORIGINS and p["release_disposition_ref"] == s8_ref,
+                           "S8-scope position origin / ref")
+                continue
+            _invariant(p["source_origin"] in RETAINED_ORIGINS
+                       and p["release_disposition_ref"] == scopes[sid]["release_disposition_ref"],
+                       "retained-scope position origin / ref")
+            _invariant(p["source_occurrence_id"] not in updates,
+                       "no PRINTED_LESS_THAN -> MEASURED correction in a retained scope")
+            m = planned.get(p["source_occurrence_id"])
+            _invariant(m is None or not m["censored"], "no censored measurement in a retained scope")

@@ -2050,6 +2050,448 @@ class LoaderLocationCorrectionTests(unittest.TestCase):
                 lo.main(["--export", str(pe), "--manifest", str(pm), "--mode", "validate"])
 
 
+
+# ------------------------------------------------------------------------------------------
+# D1 (owner 2026-12-19): disposition scopes for one cumulative S8 + retained interchange. Synthetic only.
+# ------------------------------------------------------------------------------------------
+# No-scope plan hashes computed with the UNCHANGED main planner (sha256 c1281587...d74d5) on these fixtures: the D1
+# change must leave every no-scope plan byte-identical (fresh and replay).
+MAIN_PLAN_SHA = {
+    "base_fresh": "28d9a23ffb0a3e0ae2747a7b6301aa232043ee0097dbe252ddad9da14c0ae7a5",
+    "base_fresh_replay": "3e93eb4c3efb44c2840bfb299a89952cd5659748dfb885b59301d4874c61cfe6",
+    "bounds_false_fresh": "100c77d698995917004d0bde1ada35f1511c9481f779a2c59027659a723596f1",
+    "bounds_false_fresh_replay": "31c8cc6b94dcf20f1b06214d54d10bb34ecd67b011bce4c53340a4130d1146f5",
+    "refs_na_pt_fresh": "32184710e743d119112d0db878571fdd960a512277400e743ff5fde89e1b5b0f",
+    "refs_na_pt_fresh_replay": "1f62da7291316a65b16945676c7d004a8a0578c1bfc217d108b1bed8f1f7cea6",
+}
+# args_summary keys of the audit row written by the UNCHANGED main loader for a load without a location correction.
+AUDIT_KEYS_MAIN = ("aquatic_response_sha256", "catalog_mapping_ref", "counts", "coverage_refs", "dra_content_sha256",
+                   "dra_id", "interchange_sha256", "loader_git_sha", "manifest_sha256", "na_coverage_count",
+                   "operation_key", "overlap_candidate_list_sha256", "overlap_recheck_sha256",
+                   "overlap_recheck_substantive_sha256", "plan_sha256", "positions_by_kind", "preflight")
+T3_DISP, T5_DISP = "AQ-SYN-T3-DISP-1", "AQ-SYN-T5-DISP-1"
+S8_RECORDS = ("R1", "R2", "R3", "R4", "R5", "R6")
+
+
+def scopes() -> dict:
+    return {"S8": {"source_tables": [{"page": 1, "table": "T1"}]},
+            "T3": {"source_tables": [{"page": 2, "table": "Syn T3"}], "release_disposition_ref": T3_DISP,
+                   "d1_destination_ref": "AQ-SYN-T3-D1", "printed_threshold_representation_ref": "AQ-SYN-T3-PT"},
+            "T5": {"source_tables": [{"page": 3, "table": "Syn T5"}], "release_disposition_ref": T5_DISP,
+                   "d1_destination_ref": "AQ-SYN-T5-D1", "na_record_permission_ref": "AQ-SYN-T5-NA"}}
+
+
+def mixed(sc: dict | None = None) -> tuple[dict, dict]:
+    """The base S8 fixture plus three retained-scope records on the existing S8 event EV-1 (no new sample or event): a point
+    (T3), a printed '<' (T3) and an NA (T5). Scopes mirrored in the interchange approvals and the manifest."""
+    e, m = export(), manifest()
+    e["records"] += [_rec("X1", "EV-1", "AN-A", "POINT", "0.7", origin="RETAINED_BATCH_REUSE", line=11, page=2,
+                          table="Syn T3"),
+                     _rec("X2", "EV-1", "AN-A", "BOUND", "0.02", origin="RETAINED_DIRECT", line=12, page=2,
+                          table="Syn T3"),
+                     _rec("X3", "EV-1", "AN-B", "NOT_ANALYZED", None, origin="RETAINED_BATCH_REUSE", line=13, page=3,
+                          table="Syn T5")]
+    m["occurrence_bindings"]["X1"] = _bind("X1", "synthetic_a")
+    sc = scopes() if sc is None else sc
+    e["approvals"]["disposition_scopes"] = copy.deepcopy(sc)
+    m["disposition_scopes"] = copy.deepcopy(sc)
+    return e, m
+
+
+def set_scopes(e: dict, m: dict, sc: dict) -> None:
+    e["approvals"]["disposition_scopes"] = copy.deepcopy(sc)
+    m["disposition_scopes"] = copy.deepcopy(sc)
+
+
+def _occ(x: str) -> str:
+    return x.split(":", 1)[1]
+
+
+def s8_rows(plan) -> dict:
+    """Every planned S8-record row of a plan, keyed by table and occurrence (records R*)."""
+    out = {}
+    for name in ("measurements", "positions", "positions_update"):
+        for row in getattr(plan, name):
+            if _occ(row["source_occurrence_id"]) in S8_RECORDS:
+                out[(name, row["source_occurrence_id"])] = row
+    for name in ("samples", "events"):
+        for row in getattr(plan, name):
+            out[(name, row.get("source_event_key") or row["source_station_key"])] = row
+    return out
+
+
+class DispositionScopeTests(unittest.TestCase):
+    # --- (c) backward compatibility -------------------------------------------------------------------
+    def test_no_scope_plans_hash_exactly_as_main(self):
+        e2, m2 = with_refs(export(), manifest(bounds=False), na=True, pt=True)
+        for name, e, m in (("base_fresh", export(), manifest()), ("bounds_false_fresh", export(), manifest(bounds=False)),
+                           ("refs_na_pt_fresh", e2, m2)):
+            p = build_plan(copy.deepcopy(e), EXPORT_SHA, copy.deepcopy(m), snap())
+            self.assertEqual(p.sha256(), MAIN_PLAN_SHA[name], name)
+            self.assertNotIn("disposition_scopes", p.inputs)
+            rp = build_plan(copy.deepcopy(e), EXPORT_SHA, copy.deepcopy(m), snap(**loaded_state(p)))
+            self.assertEqual(rp.sha256(), MAIN_PLAN_SHA[name + "_replay"], name)
+
+    def test_s8_rows_identical_with_and_without_scopes(self):
+        plain = build_plan(export(), EXPORT_SHA, manifest(), snap())
+        e, m = mixed()
+        scoped = build_plan(e, EXPORT_SHA, m, snap())
+        self.assertEqual(s8_rows(scoped), s8_rows(plain))
+        self.assertTrue(s8_rows(plain))
+        # Two-sided: the scoped plan does carry more (the retained rows) and binds the scopes into its hash.
+        self.assertNotEqual(scoped.sha256(), plain.sha256())
+        self.assertEqual(scoped.inputs["disposition_scopes"], scopes())
+
+    def test_loaded_s8_rows_replay_unchanged_under_a_mixed_interchange(self):
+        # S8 loaded first under the plain interchange, then the cumulative interchange: every loaded S8 row is
+        # replay-matched (0 S8 writes) and only the retained rows insert.
+        plain = build_plan(export(), EXPORT_SHA, manifest(), snap())
+        e, m = mixed()
+        p = build_plan(e, EXPORT_SHA, m, snap(**loaded_state(plain)))
+        c = p.counts()
+        self.assertEqual((c["samples_insert"], c["events_insert"], c["pre_existing_matched"], c["create_dra"]),
+                         (0, 0, 2, False))
+        self.assertEqual(sorted(_occ(x["occurrence"]) for x in p.positions_matched), ["R1", "R2"])
+        self.assertEqual(sorted(_occ(x["source_occurrence_id"]) for x in p.measurements), ["X1"])
+        self.assertEqual(sorted(_occ(x["source_occurrence_id"]) for x in p.positions), ["X1", "X2", "X3"])
+        # And the cumulative load replays to zero writes.
+        again = build_plan(e, EXPORT_SHA, m, snap(**loaded_state(p) | {
+            "existing_occurrences": {**loaded_state(plain)["existing_occurrences"], **loaded_state(p)["existing_occurrences"]},
+            "existing_positions": {**loaded_state(plain)["existing_positions"], **loaded_state(p)["existing_positions"]},
+            "existing_station_keys": loaded_state(plain)["existing_station_keys"],
+            "existing_event_keys": loaded_state(plain)["existing_event_keys"]}))
+        c = again.counts()
+        self.assertEqual((c["measurements_insert"], c["positions_insert"], c["pre_existing_matched"],
+                          c["positions_matched"]), (0, 0, 3, 5))
+
+    def test_a_loaded_s8_row_relabelled_into_a_retained_scope_is_stale(self):
+        # Two-sided for the replay guard: moving an S8 table into a retained scope changes its rows' ref/origin,
+        # so the loaded S8 rows no longer replay and the whole operation is refused.
+        plain = build_plan(export(), EXPORT_SHA, manifest(), snap())
+        e, m = mixed()
+        for r in e["records"]:
+            if r["occurrence_id"] in S8_RECORDS:
+                r["origin"] = "RETAINED_DIRECT"
+        sc = scopes()
+        sc["S8"]["source_tables"] = [{"page": 9, "table": "Unused"}]
+        sc["T3"]["source_tables"].append({"page": 1, "table": "T1"})
+        del sc["T3"]["printed_threshold_representation_ref"]  # so the relabelled bound is not re-kinded
+        set_scopes(e, m, sc)
+        e["records"].append(_rec("S1", "EV-1", "AN-B", "POINT", "4.0", line=14, page=9, table="Unused"))
+        m["occurrence_bindings"]["S1"] = _bind("S1", "synthetic_b")
+        with self.assertRaisesRegex(PlanError, "differs from the current interchange|SOURCE_KEY|no longer authorized"):
+            build_plan(e, EXPORT_SHA, m, snap(**loaded_state(plain)))
+
+    # --- (a) origins per scope ------------------------------------------------------------------------
+    def test_retained_origins_load_only_in_a_retained_scope(self):
+        e, m = mixed()
+        p = build_plan(e, EXPORT_SHA, m, snap())
+        by_occ = {_occ(x["source_occurrence_id"]): x for x in p.positions}
+        self.assertEqual({k: by_occ[k]["source_origin"] for k in ("X1", "X2", "X3")},
+                         {"X1": "RETAINED_BATCH_REUSE", "X2": "RETAINED_DIRECT", "X3": "RETAINED_BATCH_REUSE"})
+        self.assertEqual({k: by_occ[k]["source_origin"] for k in ("R1", "R2")}, {"R1": "S8_NEW", "R2": "REUSED_S7"})
+        x1 = next(x for x in p.measurements if _occ(x["source_occurrence_id"]) == "X1")
+        self.assertEqual(x1["source_origin"], "RETAINED_BATCH_REUSE")
+
+    def test_retained_origin_refused_without_scopes(self):
+        for origin in ("RETAINED_BATCH_REUSE", "RETAINED_DIRECT"):
+            e = export()
+            e["records"][1]["origin"] = origin
+            with self.assertRaisesRegex(PlanError, "origin must be one of"):
+                build_plan(e, EXPORT_SHA, manifest(), snap())
+
+    def test_origin_must_match_its_scope(self):
+        cases = (("R2", "RETAINED_DIRECT", "not allowed in disposition scope S8"),
+                 ("X1", "S8_NEW", "not allowed in disposition scope T3"),
+                 ("X3", "REUSED_S6", "not allowed in disposition scope T5"),
+                 ("X2", "REUSED_S7", "not allowed in disposition scope T3"))
+        for occ, origin, msg in cases:
+            e, m = mixed()
+            r = next(x for x in e["records"] if x["occurrence_id"] == occ)
+            r["origin"] = origin
+            if origin == "REUSED_S7":
+                r.update(accepted_interpretation_input="s7_interp", derivative_line_sha256="e" * 64)
+            with self.assertRaisesRegex(PlanError, msg):
+                build_plan(e, EXPORT_SHA, m, snap())
+        e, m = mixed()  # two-sided: the truthful origins plan
+        build_plan(e, EXPORT_SHA, m, snap())
+
+    # --- (b) refs per scope ---------------------------------------------------------------------------
+    def test_each_row_carries_its_scope_release_ref(self):
+        e, m = mixed()
+        p = build_plan(e, EXPORT_SHA, m, snap())
+        refs = {_occ(x["source_occurrence_id"]): x["release_disposition_ref"] for x in p.positions + p.measurements}
+        self.assertEqual(refs, {"R1": "AQ-STAGE-1", "R2": "AQ-STAGE-1", "X1": T3_DISP, "X2": T3_DISP, "X3": T5_DISP})
+
+    def test_coverage_refs_gate_per_scope(self):
+        from s8_load_plan import kind_of
+        e, m = mixed()
+        p = build_plan(e, EXPORT_SHA, m, snap())
+        self.assertEqual(kinds_of(p), {"R1": "MEASURED", "R2": "MEASURED", "X1": "MEASURED",
+                                       "X2": "PRINTED_LESS_THAN", "X3": "NOT_ANALYZED"})
+        # The S8 NA has no S8 NA permission: deferred, although T5 holds one.
+        self.assertIn({"occurrence": f"{NS}:R3", "reason": "NA_PERMISSION_ABSENT", "role": "NOT_ANALYZED"}, p.deferred)
+        # Without its scope's threshold ref a retained bound is deferred: B4 ESTABLISHED (the S8 value) never makes
+        # it a measurement.
+        sc = scopes()
+        del sc["T3"]["printed_threshold_representation_ref"]
+        set_scopes(e, m, sc)
+        rec = next(x for x in e["records"] if x["occurrence_id"] == "X2")
+        self.assertEqual(kind_of(rec, e, m), ("DEFERRED", "BOUND_B4_OR_DISPOSITION_UNRESOLVED"))
+        self.assertEqual(kind_of(e["records"][0], e, m), ("MEASURED", None))  # the S8 bound R1 under B4
+        # Without its scope's NA permission a retained NA is deferred.
+        sc = scopes()
+        del sc["T5"]["na_record_permission_ref"]
+        set_scopes(e, m, sc)
+        rec = next(x for x in e["records"] if x["occurrence_id"] == "X3")
+        self.assertEqual(kind_of(rec, e, m), ("DEFERRED", "NA_PERMISSION_ABSENT"))
+        # The S8 refs never reach a retained scope: S8 NA + threshold refs present, retained scope refs absent.
+        e, m = with_refs(*mixed(), na=True, pt=True)
+        sc = scopes()
+        for s in ("T3", "T5"):
+            for k in ("na_record_permission_ref", "printed_threshold_representation_ref"):
+                sc[s].pop(k, None)
+        set_scopes(e, m, sc)
+        rec = {x["occurrence_id"]: x for x in e["records"]}
+        self.assertEqual(kind_of(rec["R3"], e, m), ("NOT_ANALYZED", None))
+        self.assertEqual(kind_of(rec["X2"], e, m), ("DEFERRED", "BOUND_B4_OR_DISPOSITION_UNRESOLVED"))
+        self.assertEqual(kind_of(rec["X3"], e, m), ("DEFERRED", "NA_PERMISSION_ABSENT"))
+
+    def test_record_in_no_declared_scope_is_refused(self):
+        e, m = mixed()
+        e["records"].append(_rec("X4", "EV-1", "AN-A", "POINT", "0.9", origin="RETAINED_DIRECT", line=15, page=4,
+                                 table="Syn T4"))
+        m["occurrence_bindings"]["X4"] = _bind("X4", "synthetic_a")
+        with self.assertRaisesRegex(PlanError, "in no declared disposition scope"):
+            build_plan(e, EXPORT_SHA, m, snap())
+        sc = scopes()  # two-sided: declaring the table admits it
+        sc["T4"] = {"source_tables": [{"page": 4, "table": "Syn T4"}], "release_disposition_ref": "AQ-SYN-T4-DISP-1"}
+        set_scopes(e, m, sc)
+        p = build_plan(e, EXPORT_SHA, m, snap())
+        self.assertIn("X4", [_occ(x["source_occurrence_id"]) for x in p.measurements])
+        # Same page, different printed label: not the declared table.
+        e, m = mixed()
+        e["records"][-1]["source_position"]["table"] = "Syn T5 "
+        with self.assertRaisesRegex(PlanError, "in no declared disposition scope"):
+            build_plan(e, EXPORT_SHA, m, snap())
+
+    def test_scope_shape_refusals(self):
+        def variant(fn):
+            sc = scopes()
+            fn(sc)
+            return sc
+        bad = {
+            "no S8 scope": variant(lambda s: s.pop("S8")),
+            "only S8": {"S8": scopes()["S8"]},
+            "not an object": [],
+            "S8 names a ref": variant(lambda s: s["S8"].update(release_disposition_ref="AQ-STAGE-1")),
+            "S8 names a coverage ref": variant(lambda s: s["S8"].update(na_record_permission_ref="AQ-X")),
+            "retained ref missing": variant(lambda s: s["T3"].pop("release_disposition_ref")),
+            "retained ref blank": variant(lambda s: s["T3"].update(release_disposition_ref=" ")),
+            "retained unknown field": variant(lambda s: s["T3"].update(origins=["RETAINED_DIRECT"])),
+            "coverage ref blank": variant(lambda s: s["T5"].update(na_record_permission_ref="")),
+            "bad scope id": variant(lambda s: s.update({"t4": {"source_tables": [{"page": 8, "table": "x"}],
+                                                               "release_disposition_ref": "AQ-Y"}})),
+            "no tables": variant(lambda s: s["T3"].update(source_tables=[])),
+            "table extra key": variant(lambda s: s["T3"]["source_tables"][0].update(row=1)),
+            "page not int": variant(lambda s: s["T3"]["source_tables"][0].update(page="2")),
+            "page bool": variant(lambda s: s["T3"]["source_tables"][0].update(page=True)),
+            "page zero": variant(lambda s: s["T3"]["source_tables"][0].update(page=0)),
+            "table blank": variant(lambda s: s["T3"]["source_tables"][0].update(table=" ")),
+            "table twice": variant(lambda s: s["T5"]["source_tables"].append({"page": 2, "table": "Syn T3"})),
+            "S8 table claimed by a retained scope": variant(lambda s: s["T5"]["source_tables"].append(
+                {"page": 1, "table": "T1"})),
+            "table twice, case/space variant": variant(lambda s: s["T5"]["source_tables"].append(
+                {"page": 1, "table": " t1"})),
+            "release ref shared": variant(lambda s: s["T5"].update(release_disposition_ref=T3_DISP)),
+            "release ref shared, case/space variant": variant(
+                lambda s: s["T5"].update(release_disposition_ref=" " + T3_DISP.lower())),
+        }
+        from s8_load_plan import validate_export, validate_manifest
+        bad["null (present is not absent)"] = None
+        for name, sc in bad.items():
+            # Mirrored on both sides, so only the shape check itself can refuse (never the mirror check).
+            e, m = mixed()
+            set_scopes(e, m, sc)
+            with self.assertRaisesRegex(PlanError, r"^manifest\.disposition_scopes", msg=name):
+                validate_manifest(m)
+            with self.assertRaisesRegex(PlanError, r"^interchange\.approvals\.disposition_scopes", msg=name):
+                validate_export(e)
+            with self.assertRaisesRegex(PlanError, r"^manifest\.disposition_scopes", msg=name):
+                build_plan(e, EXPORT_SHA, m, snap())
+        e, m = mixed()  # two-sided: the well-formed scopes pass both shape checks
+        validate_manifest(m)
+        validate_export(e)
+
+    def test_declared_scope_without_records_is_refused(self):
+        e, m = mixed()
+        e["records"] = [r for r in e["records"] if r["occurrence_id"] != "X3"]
+        with self.assertRaisesRegex(PlanError, r"\['T5'\] declared but carry no record"):
+            build_plan(e, EXPORT_SHA, m, snap())
+
+    def test_scopes_must_be_mirrored(self):
+        e, m = mixed()
+        del m["disposition_scopes"]
+        with self.assertRaisesRegex(PlanError, "does not match manifest.disposition_scopes"):
+            build_plan(e, EXPORT_SHA, m, snap())
+        e, m = mixed()
+        m["disposition_scopes"]["T5"]["release_disposition_ref"] = "AQ-SYN-OTHER"
+        with self.assertRaisesRegex(PlanError, "does not match manifest.disposition_scopes"):
+            build_plan(e, EXPORT_SHA, m, snap())
+        e, m = export(), manifest()  # manifest-only scopes on a plain interchange
+        m["disposition_scopes"] = scopes()
+        with self.assertRaisesRegex(PlanError, "does not match manifest.disposition_scopes"):
+            build_plan(e, EXPORT_SHA, m, snap())
+
+    def test_retained_scope_needs_its_own_d1_and_its_own_release_ref(self):
+        sc = scopes()
+        del sc["T5"]["d1_destination_ref"]
+        with self.assertRaisesRegex(PlanError, "scope T5: a NOT_ANALYZED or PRINTED_LESS_THAN permission requires"):
+            self._plan(sc)
+        # The S8 d1 (approvals) never satisfies a retained scope.
+        with self.assertRaisesRegex(PlanError, "scope T5: a NOT_ANALYZED or PRINTED_LESS_THAN permission requires"):
+            self._plan(sc, s8_d1=True)
+        for variant in ("AQ-STAGE-1", "AQ-STAGE-1 ", " aq-stage-1"):  # the S8 staging ref, or a spelling of it
+            sc = scopes()
+            sc["T3"]["release_disposition_ref"] = variant
+            with self.assertRaisesRegex(PlanError, "repeats the S8 staging_disposition.ref", msg=repr(variant)):
+                self._plan(sc)
+        # Two-sided: the scope's own d1 and a distinct ref plan (also with the S8 d1 present).
+        self._plan(scopes())
+        self._plan(scopes(), s8_d1=True)
+
+    def _plan(self, sc, s8_d1: bool = False):
+        e, m = mixed(sc)
+        if s8_d1:
+            e, m = with_refs(e, m, na=False, pt=False, d1=True)
+        return build_plan(e, EXPORT_SHA, m, snap())
+
+    def test_scope_invariant_refuses_a_tampered_row(self):
+        from s8_load_plan import _assert_plan_invariants
+        e, m = mixed()
+        p = build_plan(e, EXPORT_SHA, m, snap())
+        _assert_plan_invariants(p)
+        for occ, field, value in (("X2", "release_disposition_ref", "AQ-STAGE-1"), ("X3", "source_origin", "S8_NEW"),
+                                  ("R1", "release_disposition_ref", T3_DISP), ("R1", "source_origin", "RETAINED_DIRECT"),
+                                  ("R2", "release_disposition_ref", "AQ-SYN-NOT-A-SCOPE-REF")):
+            q = copy.deepcopy(p)
+            row = next(x for x in q.positions if _occ(x["source_occurrence_id"]) == occ)
+            row[field] = value
+            if row["position_kind"] == "MEASURED":  # keep the measurement equal so only the scope check can fire
+                mrow = next(x for x in q.measurements if x["source_occurrence_id"] == row["source_occurrence_id"])
+                mrow[field] = value
+            with self.assertRaisesRegex(PlanError, "position origin / ref", msg=f"{occ}.{field}"):
+                _assert_plan_invariants(q)
+        q = copy.deepcopy(p)
+        q.positions[0]["source_position"]["page"] = 7
+        with self.assertRaisesRegex(PlanError, "in a declared disposition scope"):
+            _assert_plan_invariants(q)
+
+    def test_retained_bound_with_a_binding_is_never_measured(self):
+        # A retained bound that HAS a measurement binding, with the S8 B4 established (fixture) and no scope threshold
+        # ref: it stays DEFERRED and its binding unused. If kind_of ever measured it under the S8 B4, the plan
+        # invariant itself refuses (mutant M5 dies here with "no censored measurement in a retained scope").
+        sc = scopes()
+        del sc["T3"]["printed_threshold_representation_ref"]
+        e, m = mixed(sc)
+        m["occurrence_bindings"]["X2"] = _bind("X2", "synthetic_a")
+        p = build_plan(e, EXPORT_SHA, m, snap())
+        self.assertIn({"occurrence": f"{NS}:X2", "reason": "BOUND_B4_OR_DISPOSITION_UNRESOLVED", "role": "BOUND"},
+                      p.deferred)
+        self.assertIn(f"{NS}:X2", p.unused_bindings)
+        self.assertFalse(any(x["censored"] for x in p.measurements if _occ(x["source_occurrence_id"]) == "X2"))
+
+    def test_invariant_refuses_censored_measurement_or_promotion_in_a_retained_scope(self):
+        from s8_load_plan import _assert_plan_invariants
+        e, m = mixed()
+        p = build_plan(e, EXPORT_SHA, m, snap())
+        _assert_plan_invariants(p)
+        # A censored measurement in scope T3 (shape-valid bound row, equal provenance on its MEASURED position).
+        q = copy.deepcopy(p)
+        x1 = next(x for x in q.measurements if _occ(x["source_occurrence_id"]) == "X1")
+        x1.update(censored=True, qualifier="<", detection_limit=x1["value"], raw_value=None)
+        with self.assertRaisesRegex(PlanError, "no censored measurement in a retained scope"):
+            _assert_plan_invariants(q)
+        # The same tamper on an S8-scope measurement is a legitimate B4 bound (two-sided).
+        q = copy.deepcopy(p)
+        r2 = next(x for x in q.measurements if _occ(x["source_occurrence_id"]) == "R2")
+        r2.update(censored=True, qualifier="<", detection_limit=r2["value"], raw_value=None)
+        _assert_plan_invariants(q)
+        # A PRINTED_LESS_THAN -> MEASURED lifecycle correction in scope T3.
+        q = copy.deepcopy(p)
+        pos = next(x for x in q.positions if _occ(x["source_occurrence_id"]) == "X1")
+        q.positions.remove(pos)
+        q.positions_update.append(pos)
+        with self.assertRaisesRegex(PlanError, "no PRINTED_LESS_THAN -> MEASURED correction in a retained scope"):
+            _assert_plan_invariants(q)
+        # The same move for an S8-scope measurement passes the scope invariant (two-sided).
+        q = copy.deepcopy(p)
+        pos = next(x for x in q.positions if _occ(x["source_occurrence_id"]) == "R2")
+        q.positions.remove(pos)
+        q.positions_update.append(pos)
+        _assert_plan_invariants(q)
+
+    def test_audit_records_scopes_only_when_declared(self):
+        import json as _json
+        import s8_aquatic_load as lo
+
+        class AuditCursor:
+            def __init__(self):
+                self.audit = None
+                self.rowcount = 1
+
+            def execute(self, sql, params=None):
+                if "service_role_audit" in sql:
+                    self.audit = _json.loads(params[1])
+
+            def fetchone(self):
+                return ("syn-id",)
+
+            def fetchall(self):
+                return []
+
+        def audit(e, m):
+            p = build_plan(e, EXPORT_SHA, m, snap())
+            cur = AuditCursor()
+            summary = lo.apply_plan(cur, p, m, EXPORT_SHA, snap())
+            self.assertEqual(cur.audit, _json.loads(_json.dumps(summary)))
+            return cur.audit
+
+        plain = audit(export(), manifest())
+        # The scope-less audit shape is exactly the pre-D1 key set.
+        self.assertEqual(sorted(plain), sorted(AUDIT_KEYS_MAIN))
+        e, m = mixed()
+        scoped = audit(e, m)
+        self.assertEqual(sorted(set(scoped) - set(plain)), ["disposition_scopes", "positions_written_by_scope"])
+        self.assertEqual(scoped["disposition_scopes"], scopes())
+        zero = {"MEASURED": 0, "NOT_ANALYZED": 0, "PRINTED_LESS_THAN": 0}
+        self.assertEqual(scoped["positions_written_by_scope"],
+                         {"S8": {**zero, "MEASURED": 2}, "T3": {**zero, "MEASURED": 1, "PRINTED_LESS_THAN": 1},
+                          "T5": {**zero, "NOT_ANALYZED": 1}})
+        # The S8 coverage_refs stay the S8 scope's (no NA permission), while T5 names the one that wrote its NA row.
+        self.assertIsNone(scoped["coverage_refs"]["na_record_permission_ref"])
+        self.assertEqual(scoped["disposition_scopes"]["T5"]["na_record_permission_ref"], "AQ-SYN-T5-NA")
+
+    def test_loader_validate_mode_accepts_a_mixed_interchange(self):
+        import contextlib
+        import io
+        import json as _json
+        import tempfile
+        import s8_aquatic_load as lo
+        e, m = mixed()
+        with tempfile.TemporaryDirectory() as d:
+            pe, pm = pathlib.Path(d) / "e.json", pathlib.Path(d) / "m.json"
+            raw = _json.dumps(e).encode("utf-8")
+            pe.write_bytes(raw)
+            m["export_sha256"] = __import__("hashlib").sha256(raw).hexdigest()
+            pm.write_text(_json.dumps(m), encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = lo.main(["--export", str(pe), "--manifest", str(pm), "--mode", "validate"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(_json.loads(out.getvalue())["kinds"],
+                             {"DEFERRED": 3, "MEASURED": 4, "NOT_ANALYZED": 1, "PRINTED_LESS_THAN": 1})
+
 if __name__ == "__main__":
     result = unittest.main(exit=False, verbosity=1).result
     sys.exit(0 if result.wasSuccessful() else 1)
