@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import pathlib
 import sys
 import unittest
@@ -2069,16 +2070,40 @@ AUDIT_KEYS_MAIN = ("aquatic_response_sha256", "catalog_mapping_ref", "counts", "
                    "dra_id", "interchange_sha256", "loader_git_sha", "manifest_sha256", "na_coverage_count",
                    "operation_key", "overlap_candidate_list_sha256", "overlap_recheck_sha256",
                    "overlap_recheck_substantive_sha256", "plan_sha256", "positions_by_kind", "preflight")
+# Legacy (scope-less) goldens with the REAL export sha256 of the canonical fixture bytes, computed with the UNCHANGED
+# main planner and loader (ed4bba0f): (plan sha256 = sha256 of its canonical JSON, canonical JSON length) and the
+# sha256 of the audit args_summary JSON (fake cursor, synthetic preflight).
+LEGACY_GOLDEN = {
+    "base": {"export": "575763d63c76bc34",
+             "fresh": ("30408d5716fcc1388f7e088bee36f7e3efc0a67407ab005d8a4c674545f71445", 7216),
+             "replay": ("94c244569b63abb015bd297a07b6f13142a97c1f5fcf9baf8c5bed6a9b36fa57", 2569),
+             "audit": "f40c1b50380e546f21a4e18665d161f048847018fed7a25c0d5f9fac6af7afc7"},
+    "bounds_false": {"export": "575763d63c76bc34",
+                     "fresh": ("726be2138773e151e457af29a545e4b2fe4254c3447601d09437fe82ffd9e62c", 5407),
+                     "replay": ("1be968479cb35e348163eadffa2c43304c992e708a1f10678bb70901d7266937", 2602),
+                     "audit": "8baa35ccd0c9cb7df083a90ed7f370ce1178673888c351754805461bf58d5e58"},
+    "refs_na_pt": {"export": "27f4b195d9cbee63",
+                   "fresh": ("2e37db60e3eea63517849ad1111582e162e530a9070183f4418cc702a7c6cd77", 7192),
+                   "replay": ("c1139816fa045c1bf7787e768421aef286689b6ef3cfbe1f7ef05ff807c5a9ec", 2530),
+                   "audit": "a8f512b13f93162f700f300a6122f28ac44e5b36f349dc80bf6fb1a8ac14de95"},
+}
 T3_DISP, T5_DISP = "AQ-SYN-T3-DISP-1", "AQ-SYN-T5-DISP-1"
 S8_RECORDS = ("R1", "R2", "R3", "R4", "R5", "R6")
+
+
+# Synthetic approved row notes (Q7 round): each keeps the required phrase and asserts nothing about fraction.
+T3_NOTE = "Synthetic retained table A result; its basis and methods are not established in retained S8 evidence"
+T5_NOTE = "Synthetic retained table B result; reported as total; methods are not established in retained S8 evidence"
 
 
 def scopes() -> dict:
     return {"S8": {"source_tables": [{"page": 1, "table": "T1"}]},
             "T3": {"source_tables": [{"page": 2, "table": "Syn T3"}], "release_disposition_ref": T3_DISP,
-                   "d1_destination_ref": "AQ-SYN-T3-D1", "printed_threshold_representation_ref": "AQ-SYN-T3-PT"},
+                   "d1_destination_ref": "AQ-SYN-T3-D1", "printed_threshold_representation_ref": "AQ-SYN-T3-PT",
+                   "row_note": T3_NOTE},
             "T5": {"source_tables": [{"page": 3, "table": "Syn T5"}], "release_disposition_ref": T5_DISP,
-                   "d1_destination_ref": "AQ-SYN-T5-D1", "na_record_permission_ref": "AQ-SYN-T5-NA"}}
+                   "d1_destination_ref": "AQ-SYN-T5-D1", "na_record_permission_ref": "AQ-SYN-T5-NA",
+                   "row_note": T5_NOTE}}
 
 
 def mixed(sc: dict | None = None) -> tuple[dict, dict]:
@@ -2091,6 +2116,8 @@ def mixed(sc: dict | None = None) -> tuple[dict, dict]:
                           table="Syn T3"),
                      _rec("X3", "EV-1", "AN-B", "NOT_ANALYZED", None, origin="RETAINED_BATCH_REUSE", line=13, page=3,
                           table="Syn T5")]
+    for r in e["records"][-3:]:  # retained-scope records carry their raw unit and raw basis as printed
+        r.update(unit="mg/kg", raw_basis=f"synthetic raw basis {r['occurrence_id']}")
     m["occurrence_bindings"]["X1"] = _bind("X1", "synthetic_a")
     sc = scopes() if sc is None else sc
     e["approvals"]["disposition_scopes"] = copy.deepcopy(sc)
@@ -2171,7 +2198,7 @@ class DispositionScopeTests(unittest.TestCase):
         e, m = mixed()
         for r in e["records"]:
             if r["occurrence_id"] in S8_RECORDS:
-                r["origin"] = "RETAINED_DIRECT"
+                r.update(origin="RETAINED_DIRECT", unit=r.get("unit") or "mg/kg", raw_basis="synthetic raw basis")
         sc = scopes()
         sc["S8"]["source_tables"] = [{"page": 9, "table": "Unused"}]
         sc["T3"]["source_tables"].append({"page": 1, "table": "T1"})
@@ -2261,11 +2288,13 @@ class DispositionScopeTests(unittest.TestCase):
         e, m = mixed()
         e["records"].append(_rec("X4", "EV-1", "AN-A", "POINT", "0.9", origin="RETAINED_DIRECT", line=15, page=4,
                                  table="Syn T4"))
+        e["records"][-1]["raw_basis"] = "synthetic raw basis X4"
         m["occurrence_bindings"]["X4"] = _bind("X4", "synthetic_a")
         with self.assertRaisesRegex(PlanError, "in no declared disposition scope"):
             build_plan(e, EXPORT_SHA, m, snap())
         sc = scopes()  # two-sided: declaring the table admits it
-        sc["T4"] = {"source_tables": [{"page": 4, "table": "Syn T4"}], "release_disposition_ref": "AQ-SYN-T4-DISP-1"}
+        sc["T4"] = {"source_tables": [{"page": 4, "table": "Syn T4"}], "release_disposition_ref": "AQ-SYN-T4-DISP-1",
+                    "row_note": T3_NOTE}
         set_scopes(e, m, sc)
         p = build_plan(e, EXPORT_SHA, m, snap())
         self.assertIn("X4", [_occ(x["source_occurrence_id"]) for x in p.measurements])
@@ -2462,7 +2491,11 @@ class DispositionScopeTests(unittest.TestCase):
         self.assertEqual(sorted(plain), sorted(AUDIT_KEYS_MAIN))
         e, m = mixed()
         scoped = audit(e, m)
-        self.assertEqual(sorted(set(scoped) - set(plain)), ["disposition_scopes", "positions_written_by_scope"])
+        self.assertEqual(sorted(set(scoped) - set(plain)),
+                         ["disposition_scopes", "positions_written_by_scope", "row_note_sha256"])
+        self.assertEqual(scoped["row_note_sha256"],
+                         {"T3": hashlib.sha256(T3_NOTE.encode()).hexdigest(),
+                          "T5": hashlib.sha256(T5_NOTE.encode()).hexdigest()})
         self.assertEqual(scoped["disposition_scopes"], scopes())
         zero = {"MEASURED": 0, "NOT_ANALYZED": 0, "PRINTED_LESS_THAN": 0}
         self.assertEqual(scoped["positions_written_by_scope"],
@@ -2471,6 +2504,254 @@ class DispositionScopeTests(unittest.TestCase):
         # The S8 coverage_refs stay the S8 scope's (no NA permission), while T5 names the one that wrote its NA row.
         self.assertIsNone(scoped["coverage_refs"]["na_record_permission_ref"])
         self.assertEqual(scoped["disposition_scopes"]["T5"]["na_record_permission_ref"], "AQ-SYN-T5-NA")
+
+    # --- Q7 round: scope-specific row notes ------------------------------------------------------------
+    def test_retained_rows_carry_the_scope_note_never_basis_note(self):
+        from s8_load_plan import KIND_PREFIX, POSITION_NOTE
+        self.assertEqual({k: KIND_PREFIX[k] + BASIS_NOTE for k in KIND_PREFIX}, POSITION_NOTE)
+        e, m = mixed()
+        raw_x1 = "Syn-Basis  as Printed, X1"  # verbatim: case, hyphen and double space are kept
+        next(r for r in e["records"] if r["occurrence_id"] == "X1")["raw_basis"] = raw_x1
+        p = build_plan(e, EXPORT_SHA, m, snap())
+        pos = {_occ(x["source_occurrence_id"]): x["notes"] for x in p.positions}
+        mea = {_occ(x["source_occurrence_id"]): x["notes"] for x in p.measurements}
+
+        def block(note, table, occ, raw=None):
+            return (f"{note}; table as printed: {table}; raw unit as printed: mg/kg; raw basis as printed: "
+                    f"{raw or 'synthetic raw basis ' + occ}")
+        self.assertEqual(pos["X1"], block(T3_NOTE, "Syn T3", "X1", raw_x1))
+        self.assertEqual(pos["X2"], "printed less-than threshold: detection-limit meaning not established; "
+                         + block(T3_NOTE, "Syn T3", "X2"))
+        self.assertEqual(pos["X3"], "not analyzed as printed in the source; " + block(T5_NOTE, "Syn T5", "X3"))
+        # The full measurement note: the S8 notes layout with the scope block in the BASIS_NOTE slot.
+        self.assertEqual(mea["X1"], "printed: 0.7; analyte as printed: Analyte AN-A; original role: MEASUREMENT; "
+                         f"candidate: cand-X1 (synthetic_candidate line 11 sha256 {'d' * 64}); "
+                         + block(T3_NOTE, "Syn T3", "X1", raw_x1)
+                         + f"; catalog mapping: CAT-1#X1 (decision sha256 {DECISION_SHA}); {QUAL}")
+        for k in ("X1", "X2", "X3"):
+            self.assertNotIn(BASIS_NOTE, pos[k])
+            self.assertNotRegex(pos[k], r"(?i)fraction[^.;]*not established")
+        self.assertNotIn(BASIS_NOTE, mea["X1"])
+        # Two-sided: the S8 rows keep BASIS_NOTE, byte-identical to the scope-less plan.
+        plain = build_plan(export(), EXPORT_SHA, manifest(), snap())
+        self.assertEqual(s8_rows(p), s8_rows(plain))
+        self.assertTrue(all(BASIS_NOTE in pos[k] for k in ("R1", "R2")) and BASIS_NOTE in mea["R1"])
+
+    def test_row_note_refusals(self):
+        def variant(fn):
+            sc = scopes()
+            fn(sc)
+            return sc
+        bad = {
+            "missing": variant(lambda s: s["T3"].pop("row_note")),
+            "blank": variant(lambda s: s["T3"].update(row_note="  ")),
+            "not a string": variant(lambda s: s["T3"].update(row_note=["x"])),
+            "no required phrase": variant(lambda s: s["T3"].update(row_note="Synthetic note without the limitation")),
+            "contains BASIS_NOTE": variant(lambda s: s["T3"].update(row_note=BASIS_NOTE)),
+            "blanket fraction claim": variant(lambda s: s["T3"].update(
+                row_note="Synthetic; fraction: not established in retained S8 evidence")),
+            "blanket fraction claim, plural": variant(lambda s: s["T5"].update(
+                row_note="Synthetic; basis and fractions are not established in retained S8 evidence")),
+            "S8 declares a row_note": variant(lambda s: s["S8"].update(row_note=T3_NOTE)),
+        }
+        from s8_load_plan import validate_export, validate_manifest
+        for name, sc in bad.items():
+            e, m = mixed()
+            set_scopes(e, m, sc)
+            with self.assertRaisesRegex(PlanError, r"^manifest\.disposition_scopes", msg=name):
+                validate_manifest(m)
+            with self.assertRaisesRegex(PlanError, r"^interchange\.approvals\.disposition_scopes", msg=name):
+                validate_export(e)
+        # Two-sided: a note that names a reported fraction label (no blanket claim) is accepted.
+        sc = scopes()
+        sc["T3"]["row_note"] = "Synthetic table reports a total fraction label; methods are not established in " \
+                               "retained S8 evidence"
+        e, m = mixed(sc)
+        p = build_plan(e, EXPORT_SHA, m, snap())
+        self.assertIn("reports a total fraction label", next(x["notes"] for x in p.positions
+                                                              if _occ(x["source_occurrence_id"]) == "X1"))
+
+    def test_blanket_fraction_claim_lint_by_clause(self):
+        from s8_load_plan import blanket_fraction_claim, validate_manifest
+        tail = "; methods are not established in retained S8 evidence"
+        refused = ("Synthetic: fraction is entirely unestablished", "Synthetic: fraction has not been established",
+                   "Synthetic: fraction is not-established", "Synthetic fraction: unknown",
+                   "Not established: the synthetic fraction", "Synthetic fractions are not known",
+                   "Synthetic fraction not reported", "Synthetic FRACTION: NOT ESTABLISHED",
+                   "Synthetic fraction, basis and methods are not established in retained S8 evidence")
+        accepted = ("Synthetic retained result, keeping alpha, beta and gamma as printed. Synthetic delta, epsilon "
+                    "and zeta are not established in retained S8 evidence",
+                    "Synthetic table reports analytes as total, with fraction labels kept as printed; alpha, beta "
+                    "and gamma are not established in retained S8 evidence",
+                    "Synthetic fraction is as printed. Basis is not established in retained S8 evidence")
+        for note in refused:
+            self.assertTrue(blanket_fraction_claim(note + tail), note)
+            e, m = mixed()
+            sc = scopes()
+            sc["T3"]["row_note"] = note + tail
+            set_scopes(e, m, sc)
+            with self.assertRaisesRegex(PlanError, "blanket claim", msg=note):
+                validate_manifest(m)
+        for note in accepted:  # two-sided: comma lists and fraction labels without a negation pass
+            self.assertFalse(blanket_fraction_claim(note), note)
+            sc = scopes()
+            sc["T3"]["row_note"] = note
+            e, m = mixed(sc)
+            build_plan(e, EXPORT_SHA, m, snap())
+
+    def test_retained_record_needs_raw_unit_and_raw_basis(self):
+        for f, value in (("raw_basis", None), ("raw_basis", " "), ("unit", None), ("unit", "")):
+            e, m = mixed()
+            r = next(x for x in e["records"] if x["occurrence_id"] == "X3")
+            if value is None:
+                r.pop(f, None)
+            else:
+                r[f] = value
+            with self.assertRaisesRegex(PlanError, f"retained-scope record needs a non-blank {f}",
+                                        msg=f"{f}={value!r}"):
+                build_plan(e, EXPORT_SHA, m, snap())
+        for i in (0, 2):  # a scoped S8-scope record never carries raw_basis (R1 BOUND, R3 NOT_ANALYZED)
+            e, m = mixed()
+            e["records"][i]["raw_basis"] = "synthetic"
+            with self.assertRaisesRegex(PlanError, rf"record R{i + 1}: raw_basis is carried only by retained-scope "
+                                                   r"records$"):
+                build_plan(e, EXPORT_SHA, m, snap())
+
+    def test_unscoped_raw_basis_is_refused(self):
+        from s8_load_plan import validate_export
+        # Refused on key presence, whatever the value (a null or empty raw_basis is still the field).
+        for i, value in [(i, "synthetic") for i in range(6)] + [(0, None), (1, ""), (2, None), (3, "")]:
+            e = export()
+            e["records"][i]["raw_basis"] = value
+            with self.assertRaisesRegex(PlanError, rf"record R{i + 1}: raw_basis is carried only by retained-scope "
+                                                   r"records \(this interchange declares no disposition_scopes\)",
+                                        msg=f"R{i + 1} raw_basis={value!r}"):
+                validate_export(e)
+            with self.assertRaisesRegex(PlanError, "declares no disposition_scopes"):
+                build_plan(e, EXPORT_SHA, manifest(), snap())
+        validate_export(export())  # two-sided: the valid legacy interchange (no raw_basis) validates
+
+    def test_retained_unit_and_raw_basis_are_verbatim(self):
+        # Leading/trailing and inner spaces of raw_basis, and the spelling, case and spacing of a non-mg/kg unit, reach
+        # the composed notes, measurements.unit / raw_unit and the position printed_unit byte-for-byte.
+        raw = "  Syn  Basis, padded  "
+        unit = "uG /  g"
+        e, m = mixed()
+        for r in e["records"]:
+            if r["occurrence_id"] in ("X1", "X2", "X3"):
+                r.update(raw_basis=raw, unit=unit)
+        x1 = next(r for r in e["records"] if r["occurrence_id"] == "X1")
+        # Its own analyte/substance, so the unit cannot mix with the S8 measurements of synthetic_a.
+        x1.update(analyte_id="AN-C", printed_analyte="Analyte AN-C")
+        x1["source_position"]["physical_column_index"] = 4
+        m["substance_map"]["AN-C"] = "synthetic_c"
+        m["occurrence_bindings"]["X1"] = _bind("X1", "synthetic_c")
+        rows = {**copy.deepcopy(SUB_ROWS), "synthetic_c": {"id": "id-c", "key": "synthetic_c", "display_name": "C"}}
+        p = build_plan(e, EXPORT_SHA, m, snap(substances={"synthetic_a": "id-a", "synthetic_b": "id-b",
+                                                         "synthetic_c": "id-c"}, substance_rows=rows))
+        pos = {_occ(x["source_occurrence_id"]): x for x in p.positions}
+        mea = {_occ(x["source_occurrence_id"]): x for x in p.measurements}
+
+        def block(note, table):
+            return f"{note}; table as printed: {table}; raw unit as printed: {unit}; raw basis as printed: {raw}"
+        self.assertEqual(pos["X1"]["notes"], block(T3_NOTE, "Syn T3"))
+        self.assertEqual(pos["X2"]["notes"], "printed less-than threshold: detection-limit meaning not established; "
+                         + block(T3_NOTE, "Syn T3"))
+        self.assertEqual(pos["X3"]["notes"], "not analyzed as printed in the source; " + block(T5_NOTE, "Syn T5"))
+        self.assertEqual(mea["X1"]["notes"],
+                         "printed: 0.7; analyte as printed: Analyte AN-C; original role: MEASUREMENT; "
+                         f"candidate: cand-X1 (synthetic_candidate line 11 sha256 {'d' * 64}); "
+                         + block(T3_NOTE, "Syn T3")
+                         + f"; catalog mapping: CAT-1#X1 (decision sha256 {DECISION_SHA}); {QUAL}")
+        self.assertEqual((mea["X1"]["unit"], mea["X1"]["raw_unit"]), (unit, unit))
+        self.assertEqual((pos["X1"]["printed_unit"], pos["X2"]["printed_unit"], pos["X3"]["printed_unit"]),
+                         (unit, unit, None))
+
+    def test_legacy_unscoped_inputs_match_main_golden_with_real_export_sha(self):
+        # Valid legacy inputs (no scopes, no raw_basis): plan canonical JSON, plan hash and audit row bytes are pinned
+        # to the UNCHANGED main planner and loader. The export sha256 is computed from the actual export bytes and
+        # pinned into the manifest, never a reused constant.
+        import json as _json
+        import s8_aquatic_load as lo
+        from s8_load_plan import canonical_json
+
+        class AuditCursor:
+            rowcount = 1
+
+            def __init__(self):
+                self.audit = None
+
+            def execute(self, sql, params=None):
+                if "service_role_audit" in sql:
+                    self.audit = params[1]
+
+            def fetchone(self):
+                return ("syn-id",)
+
+            def fetchall(self):
+                return []
+
+        e2, m2 = with_refs(export(), manifest(bounds=False), na=True, pt=True)
+        cases = (("base", export(), manifest()), ("bounds_false", export(), manifest(bounds=False)),
+                 ("refs_na_pt", e2, m2))
+        for name, e, m in cases:
+            raw = canonical_json(e)
+            sha = hashlib.sha256(raw).hexdigest()
+            self.assertNotEqual(sha, EXPORT_SHA)
+            m = dict(m, export_sha256=sha)
+            fresh = build_plan(loads_strict(raw), sha, copy.deepcopy(m), snap())
+            replay = build_plan(loads_strict(raw), sha, copy.deepcopy(m), snap(**loaded_state(fresh)))
+            gold = LEGACY_GOLDEN[name]
+            self.assertEqual(sha[:16], gold["export"], name)
+            self.assertEqual(fresh.inputs["interchange_sha256"], sha)
+            for label, plan in (("fresh", fresh), ("replay", replay)):
+                body = canonical_json(plan.to_json())
+                self.assertEqual((hashlib.sha256(body).hexdigest(), len(body)), gold[label], f"{name} {label}")
+                self.assertEqual(plan.sha256(), gold[label][0])
+            cur = AuditCursor()
+            lo.apply_plan(cur, fresh, m, sha, snap(), overlap_substantive_sha256="f" * 64, preflight={"x": 1})
+            self.assertEqual(hashlib.sha256(cur.audit.encode()).hexdigest(), gold["audit"], name)
+            self.assertNotIn("disposition_scopes", _json.loads(cur.audit))
+
+    def test_note_invariant_refuses_tampered_notes(self):
+        from s8_load_plan import _assert_plan_invariants
+        e, m = mixed()
+        p = build_plan(e, EXPORT_SHA, m, snap())
+        for occ, notes in (("X3", "not analyzed as printed in the source; " + BASIS_NOTE),  # blanket note on retained
+                           ("X2", "printed less-than threshold: detection-limit meaning not established"),  # no note
+                           ("R1", "synthetic note without the basis text")):  # S8 row loses BASIS_NOTE
+            q = copy.deepcopy(p)
+            row = next(x for x in q.positions if _occ(x["source_occurrence_id"]) == occ)
+            row["notes"] = notes
+            with self.assertRaisesRegex(PlanError, "BASIS_NOTE", msg=occ):
+                _assert_plan_invariants(q)
+        q = copy.deepcopy(p)  # the measurement's notes are checked too
+        next(x for x in q.measurements if _occ(x["source_occurrence_id"]) == "X1")["notes"] += "; " + BASIS_NOTE
+        with self.assertRaisesRegex(PlanError, "never BASIS_NOTE"):
+            _assert_plan_invariants(q)
+
+    # --- D2 compatibility (not executed): a changed release caveat --------------------------------------
+    def test_changed_caveat_validates_and_old_caveat_manifest_cannot_replay(self):
+        from s8_load_plan import validate_manifest
+        changed = ("Synthetic changed caveat: for the retained tables, basis and methods are not established in "
+                   "retained S8 evidence; a reported fraction label is preserved without inference.")
+        m_new = manifest()
+        m_new["dra"]["release_caveat"] = changed
+        validate_manifest(m_new)  # keeps the mandated phrase, no basis_established_ref
+        self.assertNotIn("basis_established_ref", m_new["staging_disposition"])
+        m_bad = manifest()
+        m_bad["dra"]["release_caveat"] = "Synthetic changed caveat without the mandated limitation."
+        with self.assertRaisesRegex(PlanError, "release_caveat must state"):
+            validate_manifest(m_bad)
+        live_new = {**LIVE_DRA, "release_caveat": changed}
+        # After the (separately reviewed) caveat change, the old-caveat manifest is refused ...
+        with self.assertRaisesRegex(PlanError, "DRA identity mismatch on 'release_caveat'"):
+            build_plan(export(), EXPORT_SHA, manifest(), snap(dra=dict(live_new)))
+        # ... a changed-caveat manifest is refused before the change ...
+        with self.assertRaisesRegex(PlanError, "DRA identity mismatch on 'release_caveat'"):
+            build_plan(export(), EXPORT_SHA, m_new, snap(dra=dict(LIVE_DRA)))
+        # ... and it replays once the live DRA carries it.
+        self.assertFalse(build_plan(export(), EXPORT_SHA, m_new, snap(dra=dict(live_new))).create_dra)
 
     def test_loader_validate_mode_accepts_a_mixed_interchange(self):
         import contextlib

@@ -17,7 +17,8 @@ import test_release_control_replica as rep  # noqa: E402
 import s8_aquatic_load  # noqa: E402
 from s8_aquatic_load import run as _run  # noqa: E402
 from s8_load_plan import PlanError  # noqa: E402
-from test_s8_load_plan import DRA_ID, EXPORT_SHA, T3_DISP, T5_DISP, export, manifest, mixed, scopes  # noqa: E402
+from test_s8_load_plan import (BASIS_NOTE, DRA_ID, EXPORT_SHA, T3_DISP, T3_NOTE, T5_DISP, T5_NOTE,  # noqa: E402
+                               export, manifest, mixed, scopes)
 
 
 # Synthetic overlap re-check (sol R4 P2): non-S8 measurements of synthetic_a. The live result is pinned once in
@@ -353,6 +354,21 @@ class LoaderReplicaTests(unittest.TestCase):
             cur.execute("SELECT source_origin, release_disposition_ref FROM matrix_map.measurements"
                         " WHERE source_occurrence_id LIKE %s", ("%:X1",))
             self.assertEqual(cur.fetchall(), [("RETAINED_BATCH_REUSE", T3_DISP)])
+            # Q7 round: stored retained notes carry the scope row note, table, raw unit and raw basis, never BASIS_NOTE;
+            # the S8 rows (compared byte-for-byte above) keep BASIS_NOTE.
+            cur.execute("SELECT split_part(source_occurrence_id, ':', 2), notes FROM matrix_map.source_positions"
+                        " WHERE source_occurrence_id LIKE %s UNION ALL SELECT 'M' || split_part(source_occurrence_id,"
+                        " ':', 2), notes FROM matrix_map.measurements WHERE source_occurrence_id LIKE %s ORDER BY 1",
+                        ("%:X%", "%:X%"))
+            notes = dict(cur.fetchall())
+            self.assertEqual(sorted(notes), ["MX1", "X1", "X2", "X3"])
+            for k, (note, table) in {"X1": (T3_NOTE, "Syn T3"), "MX1": (T3_NOTE, "Syn T3"),
+                                     "X2": (T3_NOTE, "Syn T3"), "X3": (T5_NOTE, "Syn T5")}.items():
+                occ = k.lstrip("M")
+                self.assertIn(f"{note}; table as printed: {table}; raw unit as printed: mg/kg; raw basis as printed: "
+                              f"synthetic raw basis {occ}", notes[k])
+                self.assertNotIn(BASIS_NOTE, notes[k])
+            self.assertTrue(all(BASIS_NOTE in r[3] and BASIS_NOTE in r[10] for r in s8_before))
             # Audit: only the mixed load's row names the scopes; every earlier S8 row keeps the scope-less shape.
             cur.execute("SELECT args_summary FROM matrix_map.service_role_audit WHERE rpc_name = 's8_aquatic_load'"
                         " AND args_summary ->> 'dra_id' = %s", (DRA_ID,))

@@ -515,6 +515,9 @@ def apply_plan(cur, plan: Plan, manifest: dict, export_sha256: str, snapshot: Sn
             by_scope[table[(p["source_position"]["page"], p["source_position"]["table"])]][p["position_kind"]] += 1
         summary["disposition_scopes"] = scopes
         summary["positions_written_by_scope"] = by_scope
+        # Q7 round: the sha256 of each retained scope's approved row note (the text that replaces BASIS_NOTE there).
+        summary["row_note_sha256"] = {sid: sha256_bytes(s["row_note"].encode("utf-8"))
+                                      for sid, s in sorted(scopes.items()) if "row_note" in s}
     cur.execute("""INSERT INTO matrix_map.service_role_audit (rpc_name, invoked_by_role, args_summary, affected_rows, notes)
                    VALUES (%s, current_user, %s::jsonb, %s, 'S8 admin-only staging load (R2)')""",
                 (RPC_NAME, json.dumps(summary, sort_keys=True), affected))
