@@ -505,6 +505,19 @@ def apply_plan(cur, plan: Plan, manifest: dict, export_sha256: str, snapshot: Sn
                "dra_id": dra["id"], "dra_content_sha256": content, "preflight": preflight}
     if "location_correction" in manifest:  # only when pinned: the audit shape of other loads is unchanged
         summary["location_correction_sha256"] = manifest["location_correction"]["sha256"]
+    if "disposition_scopes" in manifest:  # D1, only when declared: the audit shape of scope-less loads is unchanged
+        # coverage_refs above are the S8 scope's; each retained scope's partition, release / NA / threshold / d1 refs
+        # and its inserted positions by kind are recorded here, so the row names every ref that authorized a write.
+        scopes = manifest["disposition_scopes"]
+        table = {(t["page"], t["table"]): sid for sid, s in scopes.items() for t in s["source_tables"]}
+        by_scope = {sid: {k: 0 for k in KINDS} for sid in scopes}
+        for p in plan.positions + plan.positions_update:
+            by_scope[table[(p["source_position"]["page"], p["source_position"]["table"])]][p["position_kind"]] += 1
+        summary["disposition_scopes"] = scopes
+        summary["positions_written_by_scope"] = by_scope
+        # Q7 round: the sha256 of each retained scope's approved row note (the text that replaces BASIS_NOTE there).
+        summary["row_note_sha256"] = {sid: sha256_bytes(s["row_note"].encode("utf-8"))
+                                      for sid, s in sorted(scopes.items()) if "row_note" in s}
     cur.execute("""INSERT INTO matrix_map.service_role_audit (rpc_name, invoked_by_role, args_summary, affected_rows, notes)
                    VALUES (%s, current_user, %s::jsonb, %s, 'S8 admin-only staging load (R2)')""",
                 (RPC_NAME, json.dumps(summary, sort_keys=True), affected))

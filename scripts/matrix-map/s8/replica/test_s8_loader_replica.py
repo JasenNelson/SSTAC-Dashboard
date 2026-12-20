@@ -17,7 +17,8 @@ import test_release_control_replica as rep  # noqa: E402
 import s8_aquatic_load  # noqa: E402
 from s8_aquatic_load import run as _run  # noqa: E402
 from s8_load_plan import PlanError  # noqa: E402
-from test_s8_load_plan import DRA_ID, EXPORT_SHA, export, manifest  # noqa: E402
+from test_s8_load_plan import (BASIS_NOTE, DRA_ID, EXPORT_SHA, T3_DISP, T3_NOTE, T5_DISP, T5_NOTE,  # noqa: E402
+                               export, manifest, mixed, scopes)
 
 
 # Synthetic overlap re-check (sol R4 P2): non-S8 measurements of synthetic_a. The live result is pinned once in
@@ -292,6 +293,101 @@ class LoaderReplicaTests(unittest.TestCase):
                 cur.execute("DELETE FROM matrix_map.measurements WHERE sample_event_id = '00000000-0000-4000-8000-0000000000f8'")
                 cur.execute("DELETE FROM matrix_map.sample_events WHERE id = '00000000-0000-4000-8000-0000000000f8'")
             w.close()
+
+    def test_9_mixed_scope_interchange_replays_s8_and_adds_retained_rows(self):
+        """D1 (route S): after the S8 load (test_3, or loaded here when absent), one cumulative interchange with
+        disposition scopes replays every loaded S8 row unchanged (0 S8 writes) and inserts only the retained-scope rows,
+        under RETAINED_* origins and their own scope refs; the audit row names the scopes. Needs the source_origin
+        CHECKs of migration 20261217120000 (skipped only on the --baseline schema, which lacks them)."""
+        w = self.connect()
+        w.autocommit = True
+        with w.cursor() as cur:
+            cur.execute("SELECT pg_get_constraintdef(oid) FROM pg_constraint"
+                        " WHERE conname = 'measurements_source_origin_check'")
+            if "RETAINED_BATCH_REUSE" not in (cur.fetchone() or [""])[0]:
+                w.close()
+                self.skipTest("requires the retained generalization migration (RETAINED_* source origins)")
+            cur.execute("SELECT 1 FROM matrix_map.dras WHERE id = %s", (DRA_ID,))
+            loaded = cur.fetchone() is not None
+        if not loaded:  # self-sufficient: load the plain S8 interchange first (what test_3 does)
+            conn = self.connect()
+            out = run(conn, export(), EXPORT_SHA, manifest(), apply=True,
+                      approved_plan_sha256=run(conn, export(), EXPORT_SHA, manifest())["plan_sha256"])
+            conn.close()
+            self.assertTrue(out["readback"]["ok"])
+        s8_rows_sql = ("SELECT m.source_occurrence_id, m.value, m.unit, m.notes, m.source_origin,"
+                       " m.source_adjudication_ref, m.release_disposition_ref, p.position_kind, p.source_origin,"
+                       " p.release_disposition_ref, p.notes FROM matrix_map.measurements m"
+                       " JOIN matrix_map.source_positions p ON p.measurement_id = m.id"
+                       " WHERE m.source_occurrence_id LIKE %s ORDER BY 1")
+        with w.cursor() as cur:
+            cur.execute(s8_rows_sql, ("%:R%",))
+            s8_before = cur.fetchall()
+        self.assertEqual(len(s8_before), 2)
+        e, m = mixed()
+        conn = self.connect()
+        dry = run(conn, e, EXPORT_SHA, m)
+        c = dry["counts"]
+        self.assertEqual((c["samples_insert"], c["events_insert"], c["measurements_insert"], c["positions_insert"],
+                          c["pre_existing_matched"], c["positions_matched"], c["create_dra"]), (0, 0, 1, 3, 2, 2, False))
+        before = self.counts()
+        out = run(conn, e, EXPORT_SHA, m, apply=True, approved_plan_sha256=dry["plan_sha256"])
+        self.assertTrue(out["readback"]["ok"])
+        after = self.counts()
+        self.assertEqual((after[0] - before[0], after[1] - before[1], after[2] - before[2], after[3] - before[3]),
+                         (0, 0, 0, 1))
+        replay = run(conn, e, EXPORT_SHA, m)["counts"]
+        conn.close()
+        self.assertEqual((replay["measurements_insert"], replay["positions_insert"], replay["pre_existing_matched"],
+                          replay["positions_matched"]), (0, 0, 3, 5))
+        with w.cursor() as cur:
+            cur.execute(s8_rows_sql, ("%:R%",))
+            self.assertEqual(cur.fetchall(), s8_before)  # loaded S8 rows byte-identical
+            self.assertEqual({r[4] for r in s8_before} | {r[8] for r in s8_before}, {"S8_NEW", "REUSED_S7"})
+            self.assertEqual({r[6] for r in s8_before} | {r[9] for r in s8_before}, {"AQ-STAGE-1"})
+            cur.execute("SELECT split_part(source_occurrence_id, ':', 2), position_kind, source_origin,"
+                        " release_disposition_ref FROM matrix_map.source_positions"
+                        " WHERE source_occurrence_id LIKE %s ORDER BY 1", ("%:X%",))
+            self.assertEqual(cur.fetchall(), [("X1", "MEASURED", "RETAINED_BATCH_REUSE", T3_DISP),
+                                              ("X2", "PRINTED_LESS_THAN", "RETAINED_DIRECT", T3_DISP),
+                                              ("X3", "NOT_ANALYZED", "RETAINED_BATCH_REUSE", T5_DISP)])
+            cur.execute("SELECT source_origin, release_disposition_ref FROM matrix_map.measurements"
+                        " WHERE source_occurrence_id LIKE %s", ("%:X1",))
+            self.assertEqual(cur.fetchall(), [("RETAINED_BATCH_REUSE", T3_DISP)])
+            # Q7 round: stored retained notes carry the scope row note, table, raw unit and raw basis, never BASIS_NOTE;
+            # the S8 rows (compared byte-for-byte above) keep BASIS_NOTE.
+            cur.execute("SELECT split_part(source_occurrence_id, ':', 2), notes FROM matrix_map.source_positions"
+                        " WHERE source_occurrence_id LIKE %s UNION ALL SELECT 'M' || split_part(source_occurrence_id,"
+                        " ':', 2), notes FROM matrix_map.measurements WHERE source_occurrence_id LIKE %s ORDER BY 1",
+                        ("%:X%", "%:X%"))
+            notes = dict(cur.fetchall())
+            self.assertEqual(sorted(notes), ["MX1", "X1", "X2", "X3"])
+            for k, (note, table) in {"X1": (T3_NOTE, "Syn T3"), "MX1": (T3_NOTE, "Syn T3"),
+                                     "X2": (T3_NOTE, "Syn T3"), "X3": (T5_NOTE, "Syn T5")}.items():
+                occ = k.lstrip("M")
+                self.assertIn(f"{note}; table as printed: {table}; raw unit as printed: mg/kg; raw basis as printed: "
+                              f"synthetic raw basis {occ}", notes[k])
+                self.assertNotIn(BASIS_NOTE, notes[k])
+            self.assertTrue(all(BASIS_NOTE in r[3] and BASIS_NOTE in r[10] for r in s8_before))
+            # Audit: only the mixed load's row names the scopes; every earlier S8 row keeps the scope-less shape.
+            cur.execute("SELECT args_summary FROM matrix_map.service_role_audit WHERE rpc_name = 's8_aquatic_load'"
+                        " AND args_summary ->> 'dra_id' = %s", (DRA_ID,))
+            rows = [r[0] for r in cur.fetchall()]
+            scoped = [r for r in rows if "disposition_scopes" in r]
+            self.assertEqual(len(scoped), 1)
+            self.assertGreaterEqual(len(rows), 2)
+            self.assertTrue(all("positions_written_by_scope" not in r for r in rows if r not in scoped))
+            self.assertEqual(scoped[0]["disposition_scopes"], scopes())
+            self.assertEqual(scoped[0]["positions_written_by_scope"],
+                             {"S8": {"MEASURED": 0, "NOT_ANALYZED": 0, "PRINTED_LESS_THAN": 0},
+                              "T3": {"MEASURED": 1, "NOT_ANALYZED": 0, "PRINTED_LESS_THAN": 1},
+                              "T5": {"MEASURED": 0, "NOT_ANALYZED": 1, "PRINTED_LESS_THAN": 0}})
+        w.close()
+        # Fail closed afterwards: the plain S8 interchange no longer re-authorizes the retained rows.
+        conn = self.connect()
+        with self.assertRaisesRegex(PlanError, "no longer authorized"):
+            run(conn, export(), EXPORT_SHA, manifest())
+        conn.close()
 
 
 if __name__ == "__main__":
