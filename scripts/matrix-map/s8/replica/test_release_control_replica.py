@@ -289,6 +289,28 @@ class Replica:
 
 REPLICA = Replica()
 PRE_S8_SNAPSHOTS: dict[str, str | None] = {}
+START_KEYS = ("expected_dra_content_sha256", "expected_dra_absent")
+
+
+def expected_start(dra_id: str) -> dict:
+    """The loader's explicit starting-state expectation (release gate) for a test run, read by the TEST from the
+    replica on its own superuser connection: the existing DRA's content hash, or expected-absent. Callers that test
+    the gate itself pass their own expectation instead."""
+    c = REPLICA.connect()
+    c.autocommit = True
+    try:
+        with c.cursor() as cur:
+            cur.execute("SELECT matrix_map.dra_release_content_sha256(id) FROM matrix_map.dras WHERE id = %s", (dra_id,))
+            row = cur.fetchone()
+    finally:
+        c.close()
+    return {"expected_dra_absent": True} if row is None else {"expected_dra_content_sha256": row[0]}
+
+
+def with_expected_start(manifest_: dict, kwargs: dict) -> dict:
+    if not set(START_KEYS) & set(kwargs):
+        kwargs = dict(kwargs, **expected_start(manifest_["dra"]["id"]))
+    return kwargs
 
 
 def setUpModule() -> None:  # noqa: N802

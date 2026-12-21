@@ -43,6 +43,7 @@ def run(conn, manifest_, **kwargs):
     manifest_ = dict(manifest_, overlap_recheck_sha256=hashlib.sha256(RECHECK_RAW).hexdigest(),
                      overlap_substantive_sha256=PINNED["sha"])
     kwargs.setdefault("overlap_recheck_raw", RECHECK_RAW)
+    kwargs = rep.with_expected_start(manifest_, kwargs)
     saved = s8_aquatic_load.verify_code_identity
     s8_aquatic_load.verify_code_identity = lambda _sha: None
     try:

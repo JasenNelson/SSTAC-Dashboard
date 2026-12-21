@@ -107,7 +107,7 @@ def cohort(ns_char: str, dra_id: str, *, na: bool = False, pt: bool = False, bou
 
 def run(conn, e, sha, m, **kw):
     kw.setdefault("overlap_recheck_raw", RECHECK_RAW)
-    return lo.run(conn, e, sha, m, **kw)
+    return lo.run(conn, e, sha, m, **rep.with_expected_start(m, kw))
 
 
 def dry(e, sha, m) -> dict:

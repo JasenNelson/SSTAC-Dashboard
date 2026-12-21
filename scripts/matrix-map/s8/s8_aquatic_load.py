@@ -34,6 +34,24 @@ the snapshot read (under the locks in apply). Dry-run and apply output a "prefli
 server_version_num, n1_pin_check MATCH and the pinned object counts): the first dry-run after the migration
 is the recorded, read-only live pin verification.
 
+Release gate (dry-run and apply): every database run states exactly one expected starting state of the target DRA,
+--expected-dra-content-sha256 <hex> (an existing DRA whose dra_release_content_sha256 must equal it: extension) or
+--expected-dra-absent (no DRA row: initial creation); omission, both, a malformed hash or disagreement with the live
+state or with the plan's create_dra refuses. One read-only statement, after the N1 pins in dry-run and, in apply,
+after the advisory lock, the six table locks and the DRA row lock (so after every lock wait, before any insert, held
+to COMMIT), proves that the running role reads the gate's relations unfiltered (SELECT privilege, row security not
+active), pins the registration serializer (function and its enabled BEFORE INSERT trigger on
+dra_release_registrations, session_replication_role = origin), requires zero open release registrations for the DRA
+and compares the DRA's existence and content with the expectation. Registration INSERTs take the same per-DRA
+advisory lock (and, for an existing DRA, their foreign-key check also waits on the loader's DRA row lock), so one
+committed before the load is seen here and one started during it waits for COMMIT. Apply also runs the gate once
+before the advisory, table and row locks (it takes only the ACCESS SHARE locks of its reads), so a drift refuses
+without blocking other writers. Dry-run reports the same checks without
+lock protection; apply records them in the audit row. The post-commit readback checks the new state (the audited
+content), never the old expected hash. Boundary (disclosed): the gate does not lock dra_release_registrations,
+private_data_grants or service_role_audit against DDL; a privileged administrator who disables the serializer or
+changes privileges / row security while a load is in flight is outside this control (as for the N1 pins).
+
 Location correction: a manifest may pin an Aquatic location-evidence
 correction (manifest.location_correction {sha256, ref}); then --location-correction <file> is required, is hash-bound
 and validated offline before any database read, and the stations it binds are expected in the corrected (located,
@@ -51,6 +69,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -217,6 +236,123 @@ def verify_n1_objects(cur) -> dict:
                             f"{where}")
     return {"server_version": server_version, "server_version_num": server_version_num, "n1_pin_check": "MATCH",
             "n1_functions_pinned": len(N1_FUNCTION_DEF_MD5), "n1_triggers_pinned": len(N1_TRIGGER_DEF_MD5)}
+
+
+# Release gate. The relations the gate and the locked snapshot rely on for presence or ABSENCE: the DRA row and its
+# content hash (dra_release_content_sha256 is SECURITY INVOKER and reads samples, sample_events, substances,
+# measurements and source_positions), open registrations, active grants, foreign rows (samples directly; measurements
+# and positions through sample_events / samples joins) and site-aggregate rows; plus the audit relation the operation
+# writes and the owner reads back. Each must be readable by the running role and unfiltered by row security, proven in
+# the same statement as the gate's reads. No role change or bypass is attempted.
+RELEASE_GATE_RELATIONS = ("matrix_map.dra_release_registrations", "matrix_map.dras", "matrix_map.measurements",
+                          "matrix_map.private_data_grants", "matrix_map.sample_events", "matrix_map.samples",
+                          "matrix_map.service_role_audit", "matrix_map.site_aggregate_publications",
+                          "matrix_map.source_positions", "matrix_map.substances")
+# The registration serializer of migration 20261208120000 (section 4c-ter): md5 of pg_get_functiondef and of
+# pg_get_triggerdef, measured on the local replica from the migration bytes. Deliberately not in the N1 pin tables'
+# literal shapes (the retained loader mirrors those tables exactly).
+RELEASE_SERIALIZER = {"function": "matrix_map.serialize_release_registration()",
+                      "function_def_md5": "e1f924a221911124b5564d666ff658c7",
+                      "relation": "matrix_map.dra_release_registrations",
+                      "trigger": "trg_release_registrations_serialize",
+                      "trigger_def_md5": "b6832d0bb6a603df4a8ff91185a2b31e"}
+RELEASE_GATE_SQL = """SELECT jsonb_build_object(
+  'role', current_user,
+  'session_replication_role', current_setting('session_replication_role'),
+  'visibility', (SELECT coalesce(jsonb_agg(jsonb_build_array(x.rel,
+                                   has_table_privilege(current_user, x.rel::regclass, 'SELECT'),
+                                   row_security_active(x.rel::regclass)) ORDER BY x.rel), '[]'::jsonb)
+                   FROM unnest(%(rels)s::text[]) AS x(rel)),
+  'serializer_function_md5', (SELECT md5(pg_get_functiondef(p.oid)) FROM pg_proc p
+                                WHERE p.oid = to_regprocedure(%(fn)s)),
+  'serializer_triggers', (SELECT coalesce(jsonb_agg(jsonb_build_array(t.tgname, md5(pg_get_triggerdef(t.oid)),
+                                   t.tgenabled::text, t.tgfoid = to_regprocedure(%(fn)s)) ORDER BY t.tgname),
+                                   '[]'::jsonb)
+                            FROM pg_trigger t
+                           WHERE t.tgrelid = to_regclass(%(trel)s) AND t.tgname = %(tname)s AND NOT t.tgisinternal),
+  'dra_rows', (SELECT count(*) FROM matrix_map.dras d WHERE d.id = %(dra)s::uuid),
+  'open_registrations', (SELECT count(*) FROM matrix_map.dra_release_registrations r
+                          WHERE r.dra_id = %(dra)s::uuid AND r.consumed_at IS NULL AND r.voided_at IS NULL),
+  'content_sha256', (SELECT matrix_map.dra_release_content_sha256(d.id) FROM matrix_map.dras d
+                      WHERE d.id = %(dra)s::uuid))"""
+RELEASE_GATE_KEYS = {"role", "session_replication_role", "visibility", "serializer_function_md5",
+                     "serializer_triggers", "dra_rows", "open_registrations", "content_sha256"}
+_HEX64 = re.compile(r"^[0-9a-f]{64}\Z")
+
+
+def parse_expected_start(content_sha256=None, absent=None) -> dict:
+    """Exactly one explicit starting-state expectation for the target DRA; never inferred from a missing argument."""
+    if absent is not None and not isinstance(absent, bool):
+        raise PlanError("expected DRA start: expected-absent must be true or false")
+    if absent is True:
+        if content_sha256 is not None:
+            raise PlanError("expected DRA start: give either an expected content hash or expected-absent, not both")
+        return {"dra_state": "absent"}
+    if content_sha256 is None:
+        raise PlanError("expected DRA start is required: --expected-dra-content-sha256 <hex> for an existing DRA or "
+                        "--expected-dra-absent for initial creation")
+    if not isinstance(content_sha256, str) or not _HEX64.match(content_sha256):
+        raise PlanError("expected DRA start: the content hash must be 64 lowercase hex")
+    return {"dra_state": "present", "content_sha256": content_sha256}
+
+
+def evaluate_release_gate(row, expected: dict, dra_id: str, *, locked: bool) -> dict:
+    """Pure check of the RELEASE_GATE_SQL result; fail closed on any missing, duplicated, unexpected or NULL value."""
+    if not isinstance(row, dict) or set(row) != RELEASE_GATE_KEYS:
+        raise PlanError("release gate: unexpected result shape; refused")
+    if row["session_replication_role"] != "origin":
+        raise PlanError("release gate: this session's session_replication_role is not 'origin' (the N1 guards on the "
+                        "loader's own writes would not fire); refused")
+    vis = row["visibility"]
+    names = [v[0] if isinstance(v, list) and len(v) == 3 else None for v in (vis if isinstance(vis, list) else [None])]
+    if sorted(names, key=str) != sorted(RELEASE_GATE_RELATIONS) or len(set(names)) != len(names):
+        raise PlanError("release gate: the visibility check did not return exactly the gate relations; refused")
+    for rel, can_select, rls_active in vis:
+        if can_select is not True or rls_active is not False:
+            raise PlanError(f"release gate: {rel} is not readable unfiltered by the running role (SELECT privilege "
+                            "and row security not active are required); absence cannot be proven; refused")
+    want = RELEASE_SERIALIZER
+    if (row["serializer_function_md5"] != want["function_def_md5"]
+            or row["serializer_triggers"] != [[want["trigger"], want["trigger_def_md5"], "O", True]]):
+        raise PlanError("release gate: the registration serializer (function or its enabled trigger on "
+                        "dra_release_registrations) is missing, disabled or differs from the reviewed definition; refused")
+    n, opened, content = row["dra_rows"], row["open_registrations"], row["content_sha256"]
+    if type(n) is not int or type(opened) is not int:
+        raise PlanError("release gate: unexpected count result; refused")
+    if opened != 0:
+        raise PlanError(f"release gate: the DRA has {opened} open release registration(s); refused")
+    if expected["dra_state"] == "present":
+        if n != 1 or content != expected["content_sha256"]:
+            raise PlanError("release gate: the DRA is absent or its content differs from the expected starting "
+                            "content; refused")
+    elif n != 0 or content is not None:
+        raise PlanError("release gate: expected an absent DRA but the DRA exists; refused")
+    return {"expected": dict(expected), "dra_id": dra_id, "role": row["role"], "lock_protected": locked,
+            "relations_readable_unfiltered": sorted(names), "serializer_pin": "MATCH",
+            "session_replication_role": "origin", "open_registrations": 0,
+            "observed_content_sha256": content}
+
+
+def release_gate(cur, manifest: dict, expected: dict, *, locked: bool) -> dict:
+    """Runs RELEASE_GATE_SQL once in the caller's transaction (in apply: after every lock is held) and evaluates it.
+    A failed read (privilege, missing relation or function) refuses; nothing is skipped."""
+    dra_id = manifest["dra"]["id"]
+    s = RELEASE_SERIALIZER
+    try:
+        cur.execute(RELEASE_GATE_SQL, {"rels": list(RELEASE_GATE_RELATIONS), "fn": s["function"],
+                                       "trel": s["relation"], "tname": s["trigger"], "dra": dra_id})
+        rows = cur.fetchall()
+    except Exception as exc:  # noqa: BLE001 - any failed gate read is a refusal (the caller rolls back)
+        raise PlanError(f"release gate: the gate read failed ({type(exc).__name__}, SQLSTATE "
+                        f"{getattr(exc, 'pgcode', None)}); refused") from exc
+    if len(rows) != 1 or len(rows[0]) != 1:
+        raise PlanError("release gate: unexpected result shape; refused")
+    return evaluate_release_gate(rows[0][0], expected, dra_id, locked=locked)
+
+
+def check_plan_start(plan, expected: dict) -> None:
+    if bool(plan.create_dra) != (expected["dra_state"] == "absent"):
+        raise PlanError("release gate: the plan's create_dra disagrees with the expected DRA start; refused")
 
 
 # Keys of the overlap query result that change on every run; everything else is substantive.
@@ -394,9 +530,10 @@ def read_snapshot(cur, manifest: dict, ns: str, lock: bool = False) -> Snapshot:
 
 
 def apply_plan(cur, plan: Plan, manifest: dict, export_sha256: str, snapshot: Snapshot,
-               overlap_substantive_sha256: str | None = None, preflight: dict | None = None) -> dict:
+               overlap_substantive_sha256: str | None = None, preflight: dict | None = None,
+               release_gate_record: dict | None = None) -> dict:
     """Executes inside the caller's open transaction. Caller commits only if this returns. `preflight` (server
-    version + pin result from verify_n1_objects) is recorded in the audit row."""
+    version + pin result from verify_n1_objects) and the release gate result are recorded in the audit row."""
     dra = manifest["dra"]
     cur.execute("SELECT set_config('matrix_map.release_control_write', 'loader', true)")
     if plan.create_dra:
@@ -503,6 +640,8 @@ def apply_plan(cur, plan: Plan, manifest: dict, export_sha256: str, snapshot: Sn
                                      "updated_to_measured": counts["positions_update"],
                                      "matched": counts["positions_matched"]},
                "dra_id": dra["id"], "dra_content_sha256": content, "preflight": preflight}
+    if release_gate_record is not None:  # the expected start and the locked gate result of this operation
+        summary["release_gate"] = release_gate_record
     if "location_correction" in manifest:  # only when pinned: the audit shape of other loads is unchanged
         summary["location_correction_sha256"] = manifest["location_correction"]["sha256"]
     if "disposition_scopes" in manifest:  # D1, only when declared: the audit shape of scope-less loads is unchanged
@@ -527,8 +666,10 @@ def apply_plan(cur, plan: Plan, manifest: dict, export_sha256: str, snapshot: Sn
 
 def run(conn, export: dict, export_sha256: str, manifest: dict, *, apply: bool = False,
         approved_plan_sha256: str | None = None, overlap_recheck_raw: bytes | None = None,
-        location_correction_raw: bytes | None = None) -> dict:
+        location_correction_raw: bytes | None = None, expected_dra_content_sha256: str | None = None,
+        expected_dra_absent: bool | None = None) -> dict:
     verify_code_identity(manifest["loader_git_sha"])  # reviewed-code pin, before any database read
+    expected = parse_expected_start(expected_dra_content_sha256, expected_dra_absent)  # before any database read
     if overlap_recheck_raw is None:
         raise PlanError("the pinned overlap re-check file is required for dry-run and apply")
     recheck = load_overlap_recheck(overlap_recheck_raw, manifest)  # before any database read
@@ -543,14 +684,16 @@ def run(conn, export: dict, export_sha256: str, manifest: dict, *, apply: bool =
             with conn.cursor() as cur:
                 require_source_positions(cur)  # N1: fail closed before anything else is read
                 preflight = verify_n1_objects(cur)  # P3-3: pins before the overlap re-check and any planning read
+                gate = release_gate(cur, manifest, expected, locked=False)  # visible state; no lock protection
                 overlap_recheck(cur, recheck, manifest)
                 snap = read_snapshot(cur, manifest, ns)
                 plan = build_plan(export, export_sha256, manifest, snap, location_correction_raw=lc)
+                check_plan_start(plan, expected)
         finally:
             conn.rollback()
             conn.set_session(readonly=False)
-        return {"mode": "dry-run", "preflight": preflight, "plan_sha256": plan.sha256(), "counts": plan.counts(),
-                "plan": plan.to_json()}
+        return {"mode": "dry-run", "preflight": preflight, "release_gate": gate, "plan_sha256": plan.sha256(),
+                "counts": plan.counts(), "plan": plan.to_json()}
     if not approved_plan_sha256:
         raise PlanError("--apply requires --approved-plan-sha256")
     try:
@@ -564,6 +707,12 @@ def run(conn, export: dict, export_sha256: str, manifest: dict, *, apply: bool =
             # P3-3: the pins are verified BEFORE any lock, so a mismatch never blocks other matrix_map writers.
             # read_snapshot verifies them again under the locks.
             preflight = verify_n1_objects(cur)
+            # Early, unlocked pass of the same gate (like the N1 pins): a drifted serializer, unproven visibility or a
+            # wrong expectation refuses before the advisory, table and row locks (only the ACCESS SHARE locks of its
+            # reads, which conflict only with ACCESS EXCLUSIVE locks), so it never blocks another matrix_map writer. Not
+            # relied on:
+            # the gate is repeated under the locks below.
+            release_gate(cur, manifest, expected, locked=False)
             # Lock order (N1 10.4): advisory lock -> the six tables -> DRA row. Serializes the duplicate screen
             # and the snapshot with every other matrix_map writer (BN-RRM ETL, catalog writes, flip_dra_public):
             # SHARE ROW EXCLUSIVE blocks concurrent INSERT/UPDATE/DELETE until commit and is self-exclusive;
@@ -574,13 +723,17 @@ def run(conn, export: dict, export_sha256: str, manifest: dict, *, apply: bool =
             for table in APPLY_LOCK_TABLES:
                 cur.execute(f"LOCK TABLE matrix_map.{table} IN SHARE ROW EXCLUSIVE MODE")
             cur.execute("SELECT 1 FROM matrix_map.dras WHERE id = %s FOR UPDATE", (manifest["dra"]["id"],))
+            # Release gate: a fresh READ COMMITTED statement after every lock wait and before any insert; the
+            # advisory key (also taken by registration INSERTs), the table locks and the row lock hold to COMMIT.
+            gate = release_gate(cur, manifest, expected, locked=True)
             ovl = overlap_recheck(cur, recheck, manifest)  # under the locks, before any insert
             snap = read_snapshot(cur, manifest, ns, lock=True)
             plan = build_plan(export, export_sha256, manifest, snap, location_correction_raw=lc)
+            check_plan_start(plan, expected)
             if plan.sha256() != approved_plan_sha256:
                 raise PlanError(f"live plan {plan.sha256()} != approved {approved_plan_sha256}; nothing written")
             summary = apply_plan(cur, plan, manifest, export_sha256, snap, overlap_substantive_sha256=ovl,
-                                 preflight=preflight)
+                                 preflight=preflight, release_gate_record=gate)
         conn.commit()
     except Exception:
         conn.rollback()
@@ -671,7 +824,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--location-correction", type=pathlib.Path,
                     help="Aquatic location-correction file pinned by manifest.location_correction.sha256 (required "
                          "when the manifest pins one; refused otherwise)")
+    ap.add_argument("--expected-dra-content-sha256",
+                    help="dry-run/apply: the existing target DRA's expected starting dra_release_content_sha256")
+    ap.add_argument("--expected-dra-absent", action="store_true",
+                    help="dry-run/apply: the target DRA is expected NOT to exist yet (initial creation)")
     args = ap.parse_args(argv)
+    expected_absent = True if args.expected_dra_absent else None
 
     raw = args.export.read_bytes()
     export_sha = sha256_bytes(raw)
@@ -684,6 +842,9 @@ def main(argv: list[str] | None = None) -> int:
     located = location_expectations(export, manifest, lc_raw)  # offline: pin, file, interchange, manifest
     if args.apply and args.mode == "validate":
         print("--apply cannot be combined with --mode validate", file=sys.stderr)
+        return 2
+    if args.mode == "validate" and (args.expected_dra_content_sha256 is not None or expected_absent):
+        print("--expected-dra-* apply only to dry-run and apply (validate reads no database)", file=sys.stderr)
         return 2
     if args.mode == "validate":
         ok = manifest["export_sha256"] == export_sha
@@ -698,6 +859,7 @@ def main(argv: list[str] | None = None) -> int:
                           "location_correction_bound_stations": len(located)}))
         return 0 if ok and not unbound else 2
     verify_code_identity(manifest["loader_git_sha"])  # before reading any credential or database
+    parse_expected_start(args.expected_dra_content_sha256, expected_absent)  # refused before any credential
     if args.overlap_recheck is None:
         print("--overlap-recheck is required for dry-run and apply", file=sys.stderr)
         return 2
@@ -711,7 +873,8 @@ def main(argv: list[str] | None = None) -> int:
     conn = psycopg2.connect(dsn)
     try:
         out = run(conn, export, export_sha, manifest, apply=args.apply, approved_plan_sha256=args.approved_plan_sha256,
-                  overlap_recheck_raw=recheck_raw, location_correction_raw=lc_raw)
+                  overlap_recheck_raw=recheck_raw, location_correction_raw=lc_raw,
+                  expected_dra_content_sha256=args.expected_dra_content_sha256, expected_dra_absent=expected_absent)
     finally:
         conn.close()
     if args.plan_out and "plan" in out:

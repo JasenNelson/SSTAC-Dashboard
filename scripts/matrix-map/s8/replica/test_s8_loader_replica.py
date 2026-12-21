@@ -37,6 +37,7 @@ def run(conn, export_, export_sha, manifest_, **kwargs):
     manifest_ = dict(manifest_, overlap_recheck_sha256=hashlib.sha256(RECHECK_RAW).hexdigest(),
                      overlap_substantive_sha256=PINNED_SUBSTANTIVE["sha"])
     kwargs.setdefault("overlap_recheck_raw", RECHECK_RAW)
+    kwargs = rep.with_expected_start(manifest_, kwargs)
     saved = s8_aquatic_load.verify_code_identity
     s8_aquatic_load.verify_code_identity = lambda _sha: None
     try:
@@ -283,7 +284,7 @@ class LoaderReplicaTests(unittest.TestCase):
                              overlap_substantive_sha256=PINNED_SUBSTANTIVE["sha"])
                     with self.subTest(evil=evil[:60]), self.assertRaises(psycopg2.Error):
                         _run(conn, export(), EXPORT_SHA, m, apply=True, approved_plan_sha256=plan_sha,
-                             overlap_recheck_raw=evil)
+                             overlap_recheck_raw=evil, **rep.expected_start(m["dra"]["id"]))
             finally:
                 s8_aquatic_load.verify_code_identity = saved
             self.assertEqual(self.counts(), before)
