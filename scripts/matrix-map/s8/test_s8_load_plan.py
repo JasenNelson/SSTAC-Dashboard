@@ -1260,6 +1260,10 @@ PREFLIGHT = {"server_version": "17.4", "server_version_num": 170004, "n1_pin_che
              "n1_functions_pinned": 9, "n1_triggers_pinned": 10}
 
 
+# An explicit starting-state expectation (release gate): synthetic, never a real content hash.
+START = {"expected_dra_content_sha256": "b" * 64}
+
+
 class FakeCursor:
     """Records SQL; returns `result` for the re-check query (any SQL that is not savepoint/SET plumbing)."""
 
@@ -1355,8 +1359,10 @@ class OverlapRecheckTests(unittest.TestCase):
         with self.assertRaises(PlanError):
             lo.load_overlap_recheck(dup, dict(m, overlap_recheck_sha256=__import__("hashlib").sha256(dup).hexdigest()))
 
-    def _run_stubbed(self, live, apply=True, raw=None, m=None, pin_mismatch=False):
-        """run() with identity, pins, snapshot, planner and writer stubbed; returns (sql log, calls, error)."""
+    def _run_stubbed(self, live, apply=True, raw=None, m=None, pin_mismatch=False, start=None, gate_error=None,
+                     create_dra=False, locked_gate_error=None):
+        """run() with identity, pins, release gate, snapshot, planner and writer stubbed; returns (sql log, calls,
+        error)."""
         lo, raw0, m0 = self.pinned()
         raw, m = raw if raw is not None else raw0, m if m is not None else m0
         log, calls = [], []
@@ -1377,6 +1383,9 @@ class OverlapRecheckTests(unittest.TestCase):
                 calls.append("rollback")
 
         class StubPlan:
+            def __init__(self):
+                self.create_dra = create_dra
+
             def sha256(self):
                 return "a" * 64
 
@@ -1389,6 +1398,15 @@ class OverlapRecheckTests(unittest.TestCase):
         def fake_snapshot(cur, manifest, ns, lock=False):
             log.append("READ_SNAPSHOT")
 
+        def fake_gate(cur, manifest, expected, *, locked):
+            log.append("RELEASE_GATE")
+            calls.append(("release_gate", expected, locked))
+            if gate_error:
+                raise PlanError(gate_error)
+            if locked_gate_error and locked:   # e.g. a registration committed while the apply waited for its locks
+                raise PlanError(locked_gate_error)
+            return {"expected": expected, "lock_protected": locked}
+
         def fake_apply(*a, **kw):
             log.append("APPLY_PLAN")
             calls.append(("apply_plan", kw))
@@ -1399,20 +1417,21 @@ class OverlapRecheckTests(unittest.TestCase):
             if pin_mismatch:
                 raise PlanError("N1 pin mismatch: synthetic")
             return dict(PREFLIGHT)
-        saved = (lo.verify_code_identity, lo.read_snapshot, lo.build_plan, lo.apply_plan, lo.verify_n1_objects)
+        saved = (lo.verify_code_identity, lo.read_snapshot, lo.build_plan, lo.apply_plan, lo.verify_n1_objects,
+                 lo.release_gate)
         lo.verify_code_identity = lambda _sha: None
         lo.read_snapshot, lo.build_plan, lo.apply_plan = fake_snapshot, (lambda *a, **k: StubPlan()), fake_apply
-        lo.verify_n1_objects = fake_verify
+        lo.verify_n1_objects, lo.release_gate = fake_verify, fake_gate
         err = None
         try:
             out = lo.run(Conn(), export(), EXPORT_SHA, m, apply=apply, approved_plan_sha256="a" * 64,
-                         overlap_recheck_raw=raw)
+                         overlap_recheck_raw=raw, **(start if start is not None else START))
             calls.append(("out", out))
         except Exception as exc:  # noqa: BLE001 - the test inspects which refusal happened
             err = exc
         finally:
             (lo.verify_code_identity, lo.read_snapshot, lo.build_plan, lo.apply_plan,
-             lo.verify_n1_objects) = saved
+             lo.verify_n1_objects, lo.release_gate) = saved
         return log, calls, err
 
     def test_apply_rechecks_under_lock_before_any_write(self):
@@ -1425,8 +1444,9 @@ class OverlapRecheckTests(unittest.TestCase):
         self.assertLess(query, log.index("READ_SNAPSHOT"))
         self.assertLess(query, log.index("APPLY_PLAN"))
         self.assertEqual(calls[-1], "rollback")
-        self.assertTrue(calls[0][1]["overlap_substantive_sha256"])
-        self.assertEqual(calls[0][1]["preflight"], PREFLIGHT)   # P3-5: recorded in the audit summary
+        applied = next(c[1] for c in calls if isinstance(c, tuple) and c[0] == "apply_plan")
+        self.assertTrue(applied["overlap_substantive_sha256"])
+        self.assertEqual(applied["preflight"], PREFLIGHT)   # P3-5: recorded in the audit summary
 
     def test_apply_drift_never_reaches_insert(self):
         log, calls, err = self._run_stubbed({**self.LIVE, "counts": {"n": 4}})
@@ -1442,9 +1462,10 @@ class OverlapRecheckTests(unittest.TestCase):
         log, calls, err = self._run_stubbed(self.LIVE)
         self.assertEqual(str(err), "stop after apply_plan")
         steps = [q for q in log if q.startswith(("SELECT pg_advisory_xact_lock", "LOCK TABLE", "SELECT 1 FROM matrix_map.dras"))
-                 or "SELECT synthetic_overlap" in q or q in ("READ_SNAPSHOT", "VERIFY_N1")]
+                 or "SELECT synthetic_overlap" in q or q in ("READ_SNAPSHOT", "VERIFY_N1", "RELEASE_GATE")]
         self.assertEqual(steps, [
             "VERIFY_N1",   # P3-3: the pins are verified before any lock
+            "RELEASE_GATE",   # early pass: a drift refuses before the advisory, table and row locks
             "SELECT pg_advisory_xact_lock(hashtextextended('matrix_map.release_control:' || %s::text, 0))",
             "LOCK TABLE matrix_map.dras IN SHARE ROW EXCLUSIVE MODE",
             "LOCK TABLE matrix_map.samples IN SHARE ROW EXCLUSIVE MODE",
@@ -1453,8 +1474,134 @@ class OverlapRecheckTests(unittest.TestCase):
             "LOCK TABLE matrix_map.measurements IN SHARE ROW EXCLUSIVE MODE",
             "LOCK TABLE matrix_map.source_positions IN SHARE ROW EXCLUSIVE MODE",
             "SELECT 1 FROM matrix_map.dras WHERE id = %s FOR UPDATE",
+            "RELEASE_GATE",   # after every lock wait, before the overlap re-check and any insert
             "SELECT q.r FROM (SELECT synthetic_overlap\n) AS q(r)",
             "READ_SNAPSHOT"])
+
+    def test_release_gate_position_and_record_in_both_modes(self):
+        exp = {"dra_state": "present", "content_sha256": "b" * 64}
+        for apply in (False, True):
+            log, calls, err = self._run_stubbed(self.LIVE, apply=apply)
+            with self.subTest(apply=apply):
+                gates = [i for i, q in enumerate(log) if q == "RELEASE_GATE"]
+                self.assertLess(log.index("VERIFY_N1"), gates[0])
+                self.assertLess(gates[-1], next(i for i, q in enumerate(log) if "synthetic_overlap" in q))
+                gate_calls = [c[1:] for c in calls if isinstance(c, tuple) and c[0] == "release_gate"]
+                if apply:   # early unlocked pass, then the authoritative pass under every lock
+                    self.assertEqual(gate_calls, [(exp, False), (exp, True)])
+                    self.assertLess(gates[0], next(i for i, q in enumerate(log) if "advisory" in q))
+                    self.assertLess(log.index("SELECT 1 FROM matrix_map.dras WHERE id = %s FOR UPDATE"), gates[1])
+                    self.assertEqual(calls[-2][1]["release_gate_record"]["lock_protected"], True)  # into the audit
+                else:
+                    self.assertEqual(gate_calls, [(exp, False)])
+                    self.assertIsNone(err)
+                    out = next(c[1] for c in calls if isinstance(c, tuple) and c[0] == "out")
+                    self.assertEqual(out["release_gate"]["lock_protected"], False)
+                    self.assertFalse([q for q in log if "advisory" in q or q.startswith("LOCK")])
+
+    def test_release_gate_refusal_stops_before_overlap_snapshot_and_insert(self):
+        for apply in (False, True):
+            log, calls, err = self._run_stubbed(self.LIVE, apply=apply, gate_error="release gate: synthetic")
+            with self.subTest(apply=apply):
+                self.assertIsInstance(err, PlanError)
+                self.assertFalse([q for q in log if "synthetic_overlap" in q or q in ("READ_SNAPSHOT", "APPLY_PLAN")])
+                # refused by the early pass: no advisory, table or row lock was taken (never blocks other writers)
+                self.assertFalse([q for q in log if "advisory" in q or q.startswith("LOCK") or "FOR UPDATE" in q])
+                self.assertNotIn("commit", calls)
+                self.assertIn("rollback", calls)
+
+    def test_locked_gate_refuses_after_a_passing_early_pass(self):
+        """The early pass is not relied on: state that changes while the apply waits for its locks is caught by the
+        locked pass, before the overlap re-check, the snapshot and any insert; nothing commits."""
+        log, calls, err = self._run_stubbed(self.LIVE, apply=True, locked_gate_error="release gate: synthetic locked")
+        self.assertIsInstance(err, PlanError)
+        self.assertEqual(str(err), "release gate: synthetic locked")
+        self.assertEqual([c[2] for c in calls if isinstance(c, tuple) and c[0] == "release_gate"], [False, True])
+        self.assertLess(log.index("SELECT 1 FROM matrix_map.dras WHERE id = %s FOR UPDATE"),
+                        [i for i, q in enumerate(log) if q == "RELEASE_GATE"][1])
+        self.assertFalse([q for q in log if "synthetic_overlap" in q or q in ("READ_SNAPSHOT", "APPLY_PLAN")])
+        self.assertNotIn("commit", calls)
+        self.assertEqual(calls[-1], "rollback")
+
+    def test_plan_create_dra_must_agree_with_the_expected_start(self):
+        absent = {"expected_dra_absent": True}
+        for apply in (False, True):
+            for start, create, ok in ((None, False, True), (absent, True, True), (None, True, False),
+                                      (absent, False, False)):
+                log, calls, err = self._run_stubbed(self.LIVE, apply=apply, start=start, create_dra=create)
+                with self.subTest(apply=apply, start=start, create=create):
+                    if ok and apply:
+                        self.assertEqual(str(err), "stop after apply_plan")
+                    elif ok:
+                        self.assertIsNone(err)
+                    else:
+                        self.assertIsInstance(err, PlanError)
+                        self.assertIn("create_dra disagrees", str(err))
+                        self.assertNotIn("APPLY_PLAN", log)
+
+    def test_expected_start_is_required_and_refused_before_any_database_read(self):
+        lo, raw, m = self.pinned()
+
+        class NoDb:
+            autocommit = False
+
+            def cursor(self):
+                raise AssertionError("database touched before the expected start was validated")
+        saved = lo.verify_code_identity
+        lo.verify_code_identity = lambda _sha: None
+        try:
+            bad = ({}, {"expected_dra_content_sha256": "b" * 64, "expected_dra_absent": True},
+                   {"expected_dra_content_sha256": "B" * 64}, {"expected_dra_content_sha256": "b" * 63},
+                   {"expected_dra_content_sha256": b"b" * 64}, {"expected_dra_absent": "yes"},
+                   {"expected_dra_absent": 1}, {"expected_dra_absent": False})
+            for apply in (False, True):
+                for kw in bad:
+                    with self.subTest(apply=apply, kw=kw), self.assertRaisesRegex(PlanError, "expected DRA start"):
+                        lo.run(NoDb(), export(), EXPORT_SHA, m, apply=apply, approved_plan_sha256="a" * 64,
+                               overlap_recheck_raw=raw, **kw)
+        finally:
+            lo.verify_code_identity = saved
+
+    def test_parse_expected_start(self):
+        import s8_aquatic_load as lo
+        self.assertEqual(lo.parse_expected_start("c" * 64, None), {"dra_state": "present", "content_sha256": "c" * 64})
+        self.assertEqual(lo.parse_expected_start("c" * 64, False), {"dra_state": "present", "content_sha256": "c" * 64})
+        self.assertEqual(lo.parse_expected_start(None, True), {"dra_state": "absent"})
+        for args in ((None, None), (None, False), ("c" * 64, True), ("x" * 64, None), ("", None), (None, 0)):
+            with self.subTest(args=args), self.assertRaisesRegex(PlanError, "expected DRA start"):
+                lo.parse_expected_start(*args)
+
+    def test_cli_expected_start(self):
+        import json as _json
+        import os
+        import tempfile
+        lo, raw, m = self.pinned()
+        m["export_sha256"] = EXPORT_SHA
+        saved_id = lo.verify_code_identity
+        lo.verify_code_identity = lambda _sha: None
+        saved = os.environ.pop("DATABASE_URL", None)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                ep, mp, rp = (pathlib.Path(td) / n for n in ("e.json", "m.json", "r.json"))
+                ep.write_text(_json.dumps(export()), encoding="utf-8")
+                mp.write_text(_json.dumps(m), encoding="utf-8")
+                rp.write_bytes(raw)
+                base = ["--export", str(ep), "--manifest", str(mp), "--overlap-recheck", str(rp)]
+                for extra in ([], ["--expected-dra-absent", "--expected-dra-content-sha256", "b" * 64],
+                              ["--expected-dra-content-sha256", "nothex"]):
+                    for mode in (["--mode", "dry-run"], ["--apply", "--approved-plan-sha256", "a" * 64]):
+                        with self.subTest(extra=extra, mode=mode), self.assertRaisesRegex(PlanError,
+                                                                                          "expected DRA start"):
+                            lo.main(base + mode + extra)   # refused before any credential is read
+                for ok in (["--expected-dra-absent"], ["--expected-dra-content-sha256", "b" * 64]):
+                    with self.subTest(ok=ok):
+                        self.assertEqual(lo.main(base + ["--mode", "dry-run"] + ok), 2)  # reaches DATABASE_URL
+                        # validate reads no database: an expectation there is refused, never silently ignored
+                        self.assertEqual(lo.main(base[:4] + ["--mode", "validate"] + ok), 2)
+        finally:
+            lo.verify_code_identity = saved_id
+            if saved is not None:
+                os.environ["DATABASE_URL"] = saved
 
     def test_absent_source_positions_refuses_before_any_lock_or_read(self):
         """Fail closed (documented choice): without the N1 table the loader neither plans nor writes."""
@@ -1486,7 +1633,7 @@ class OverlapRecheckTests(unittest.TestCase):
             try:
                 with self.subTest(apply=apply), self.assertRaisesRegex(PlanError, "source_positions does not exist"):
                     lo.run(Conn(), export(), EXPORT_SHA, m, apply=apply, approved_plan_sha256="a" * 64,
-                           overlap_recheck_raw=raw)
+                           overlap_recheck_raw=raw, **START)
             finally:
                 lo.verify_code_identity = saved
             self.assertFalse([q for q in log if q.startswith("LOCK") or "synthetic_overlap" in q
@@ -1577,7 +1724,7 @@ class OverlapRecheckTests(unittest.TestCase):
             for apply in (False, True):
                 with self.subTest(apply=apply), self.assertRaisesRegex(PlanError, "autocommit off"):
                     lo.run(AutoConn(), export(), EXPORT_SHA, m, apply=apply, approved_plan_sha256="a" * 64,
-                           overlap_recheck_raw=raw)
+                           overlap_recheck_raw=raw, **START)
         finally:
             lo.verify_code_identity = saved
 
@@ -1590,7 +1737,7 @@ class OverlapRecheckTests(unittest.TestCase):
                 for bad in (None, raw + b"\n"):
                     with self.subTest(apply=apply, bad=bad), self.assertRaises(PlanError):
                         lo.run(None, export(), EXPORT_SHA, m, apply=apply, approved_plan_sha256="a" * 64,
-                               overlap_recheck_raw=bad)
+                               overlap_recheck_raw=bad, **START)
         finally:
             lo.verify_code_identity = saved
 
@@ -1609,7 +1756,8 @@ class OverlapRecheckTests(unittest.TestCase):
                 ep.write_text(_json.dumps(export()), encoding="utf-8")
                 mp.write_text(_json.dumps(m), encoding="utf-8")
                 rp.write_bytes(raw + b" ")
-                base = ["--export", str(ep), "--manifest", str(mp), "--mode", "dry-run"]
+                base = ["--export", str(ep), "--manifest", str(mp), "--mode", "dry-run",
+                        "--expected-dra-content-sha256", "b" * 64]
                 self.assertEqual(lo.main(base), 2)  # no --overlap-recheck
                 with self.assertRaisesRegex(PlanError, "overlap_recheck_sha256"):
                     lo.main(base + ["--overlap-recheck", str(rp)])
@@ -2011,9 +2159,10 @@ class LoaderLocationCorrectionTests(unittest.TestCase):
         try:
             with self.assertRaisesRegex(PlanError, "its file is required"):
                 lo.run(NoDb(), export(), EXPORT_SHA, dict(m, location_correction=pinned_manifest(lraw)["location_correction"]),
-                       overlap_recheck_raw=raw_check)
+                       overlap_recheck_raw=raw_check, **START)
             with self.assertRaisesRegex(PlanError, "does not pin one"):
-                lo.run(NoDb(), export(), EXPORT_SHA, m, overlap_recheck_raw=raw_check, location_correction_raw=lraw)
+                lo.run(NoDb(), export(), EXPORT_SHA, m, overlap_recheck_raw=raw_check, location_correction_raw=lraw,
+                       **START)
         finally:
             lo.verify_code_identity = saved
 
@@ -2772,6 +2921,117 @@ class DispositionScopeTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(_json.loads(out.getvalue())["kinds"],
                              {"DEFERRED": 3, "MEASURED": 4, "NOT_ANALYZED": 1, "PRINTED_LESS_THAN": 1})
+
+
+class ReleaseGateEvaluationTests(unittest.TestCase):
+    """The release gate's pure evaluation of its one-statement result (A1 visibility, serializer pin, open
+    registrations, explicit expected start). Every case is two-sided against the passing row."""
+    H = "c" * 64
+
+    def row(self, **over):
+        import s8_aquatic_load as lo
+        s = lo.RELEASE_SERIALIZER
+        r = {"role": "postgres", "session_replication_role": "origin",
+             "visibility": [[rel, True, False] for rel in sorted(lo.RELEASE_GATE_RELATIONS)],
+             "serializer_function_md5": s["function_def_md5"],
+             "serializer_triggers": [[s["trigger"], s["trigger_def_md5"], "O", True]],
+             "dra_rows": 1, "open_registrations": 0, "content_sha256": self.H}
+        r.update(over)
+        return r
+
+    def ev(self, row, expected=None):
+        import s8_aquatic_load as lo
+        return lo.evaluate_release_gate(row, expected or {"dra_state": "present", "content_sha256": self.H},
+                                        DRA_ID, locked=True)
+
+    def test_passing_present_and_absent(self):
+        out = self.ev(self.row())
+        self.assertEqual((out["open_registrations"], out["serializer_pin"], out["lock_protected"]), (0, "MATCH", True))
+        self.assertEqual(out["observed_content_sha256"], self.H)
+        out = self.ev(self.row(dra_rows=0, content_sha256=None), {"dra_state": "absent"})
+        self.assertIsNone(out["observed_content_sha256"])
+
+    def test_refusals(self):
+        import s8_aquatic_load as lo
+        vis = [[rel, True, False] for rel in sorted(lo.RELEASE_GATE_RELATIONS)]
+        s = lo.RELEASE_SERIALIZER
+        trig = [s["trigger"], s["trigger_def_md5"], "O", True]
+        absent = {"dra_state": "absent"}
+        cases = {
+            "open_registration": (self.row(open_registrations=1), None),
+            "null_open_registrations": (self.row(open_registrations=None), None),
+            "content_mismatch": (self.row(content_sha256="d" * 64), None),
+            "present_expected_but_absent": (self.row(dra_rows=0, content_sha256=None), None),
+            "absent_expected_but_exists": (self.row(), absent),
+            "absent_expected_count_only": (self.row(dra_rows=1, content_sha256=None), absent),
+            "rls_active": (self.row(visibility=[[vis[0][0], True, True]] + vis[1:]), None),
+            "no_select": (self.row(visibility=vis[:-1] + [[vis[-1][0], False, False]]), None),
+            "null_visibility": (self.row(visibility=vis[:-1] + [[vis[-1][0], None, None]]), None),
+            "missing_relation": (self.row(visibility=vis[1:]), None),
+            "duplicate_relation": (self.row(visibility=vis + [vis[0]]), None),
+            "unexpected_relation": (self.row(visibility=vis[1:] + [["matrix_map.export_audit", True, False]]), None),
+            "visibility_not_list": (self.row(visibility=None), None),
+            "short_visibility_item": (self.row(visibility=vis[1:] + [[vis[0][0], True]]), None),
+            "serializer_function_drift": (self.row(serializer_function_md5="0" * 32), None),
+            "serializer_function_missing": (self.row(serializer_function_md5=None), None),
+            "trigger_disabled": (self.row(serializer_triggers=[trig[:2] + ["D", True]]), None),
+            "trigger_drift": (self.row(serializer_triggers=[[trig[0], "0" * 32, "O", True]]), None),
+            "trigger_wrong_function": (self.row(serializer_triggers=[trig[:3] + [False]]), None),
+            "trigger_missing": (self.row(serializer_triggers=[]), None),
+            "replication_role_replica": (self.row(session_replication_role="replica"), None),
+            "missing_key": ({k: v for k, v in self.row().items() if k != "role"}, None),
+            "extra_key": (dict(self.row(), extra=1), None),
+            "not_a_dict": (None, None),
+        }
+        for name, (row, expected) in cases.items():
+            with self.subTest(name=name), self.assertRaisesRegex(PlanError, "release gate"):
+                self.ev(row, expected)
+
+    def test_gate_read_failure_is_a_refusal(self):
+        import s8_aquatic_load as lo
+
+        class Failing:
+            def execute(self, sql, params=None):
+                raise RuntimeError("permission denied for table dra_release_registrations")
+
+        class Shape:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def execute(self, sql, params=None):
+                self.sql, self.params = sql, params
+
+            def fetchall(self):
+                return self.rows
+        m = manifest()
+        exp = {"dra_state": "present", "content_sha256": self.H}
+        with self.assertRaisesRegex(PlanError, "gate read failed"):
+            lo.release_gate(Failing(), m, exp, locked=True)
+        for rows in ([], [(self.row(),), (self.row(),)], [(self.row(), 1)]):
+            with self.subTest(rows=len(rows)), self.assertRaisesRegex(PlanError, "unexpected result shape"):
+                lo.release_gate(Shape(rows), m, exp, locked=True)
+        cur = Shape([(self.row(),)])
+        out = lo.release_gate(cur, m, exp, locked=False)
+        self.assertFalse(out["lock_protected"])
+        self.assertEqual(cur.params["rels"], list(lo.RELEASE_GATE_RELATIONS))
+        self.assertEqual(cur.params["dra"], m["dra"]["id"])
+        self.assertIn("row_security_active(x.rel::regclass)", cur.sql)
+        self.assertIn("consumed_at IS NULL AND r.voided_at IS NULL", cur.sql)
+
+    def test_gate_relations_cover_the_dra_and_every_absence_read(self):
+        import s8_aquatic_load as lo
+        self.assertEqual(set(lo.RELEASE_GATE_RELATIONS), {
+            "matrix_map.dras", "matrix_map.dra_release_registrations", "matrix_map.private_data_grants",
+            "matrix_map.service_role_audit", "matrix_map.measurements", "matrix_map.source_positions",
+            # the content hash and the foreign-row / site-aggregate absence reads go through these as well
+            "matrix_map.samples", "matrix_map.sample_events", "matrix_map.substances",
+            "matrix_map.site_aggregate_publications"})
+        self.assertEqual(len(lo.RELEASE_GATE_RELATIONS), 10)
+        import inspect
+        snapshot_src = inspect.getsource(lo.read_snapshot)
+        for rel in ("matrix_map.samples", "matrix_map.sample_events", "matrix_map.site_aggregate_publications"):
+            self.assertIn(rel, snapshot_src)   # each absence relation the snapshot reads is in the visibility set
+
 
 if __name__ == "__main__":
     result = unittest.main(exit=False, verbosity=1).result
