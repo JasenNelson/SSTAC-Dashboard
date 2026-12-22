@@ -3526,6 +3526,18 @@
       "notes": "Owner-ordered S8 post-D reproducibility closeout item (2026-12-17): the extraction-batch intake contract. Every station must resolve to exactly one of authenticated coordinates, the approved hash-pinned source-to-registry-to-site centroid binding (manifest.location_correction), or an evidence-backed UNLOCATED disposition; otherwise INTAKE_LOCATION_UNRESOLVED fails the batch. Implemented by scripts/matrix-map/s8_intake/s8_intake_contract.py (outside the pinned loader folder scripts/matrix-map/s8/) with a synthetic regression fixture. Its --freeze-dir gate performs the freeze. On FAIL it creates nothing. Each input is snapshotted once to immutable bytes. On PASS the gate creates one new directory (refused if the leaf path exists) holding exclusive copies of the checked snapshots, each verified against the digest the check recorded, and, last, freeze_record.json written directly with O_EXCL. Every file is verified through the descriptor it was created with, and before that descriptor is closed the path must still name that same regular file (st_dev/st_ino); nothing is reopened by path. A failure after the mkdir leaves the partial directory and exits non-zero. The gate never deletes, renames, links, replaces or overwrites anything. The gate's exit status is authoritative; a consumer must re-hash every file the record lists and refuse on mismatch or an unparseable record. Nothing downstream yet refuses a candidate that was not frozen through the gate: the out-of-repo candidate builder is not wired here, and the loader does not check for a freeze record. Making the loader refuse is a write-path change recorded as an owner decision. A pre-freeze gate, not a loader change. REFERENCE pending owner acceptance; not a status page (S8 status: docs/MATRIX_OPTIONS_STATUS.md section 1.6)."
     },
     {
+      "id": "matrixmap.cohort_readiness_diagnostic",
+      "path": "docs/design/matrix-map/COHORT_READINESS_DIAGNOSTIC.md",
+      "lifecycle": "REFERENCE",
+      "domain_tags": [
+        "matrix-map",
+        "cohort",
+        "diagnostic",
+        "contract"
+      ],
+      "notes": "Phase 1 offline cohort readiness diagnostic (2026-12-21): standard-library check and status commands over the existing S8 and retained candidate dialects and supported saved receipts, reporting cohort-diagnostic-report/v1 (canonical JSON and fixed-order ASCII text). Collect-all structural and dependency findings with safe locators, existing first-fault validators used only as an equivalent-stage oracle, distinct states and destination classes, scoped dated evidence with freshness relative to caller inputs only, and dependency-reuse fingerprints. Diagnostic only: it never runs a loader dry-run, build_plan, executor, database, network, shell, process or clock, and grants no permission, approval, acceptance, completion or statistical eligibility. Implemented by scripts/matrix-map/cohort/cohort_diag.py (outside the guarded loader folders) with synthetic fixtures and a unittest suite. REFERENCE; not a status page (S8 status: docs/MATRIX_OPTIONS_STATUS.md section 1.6)."
+    },
+    {
       "id": "matrix_options.status_current",
       "path": "docs/MATRIX_OPTIONS_STATUS.md",
       "lifecycle": "AUTHORITATIVE",
