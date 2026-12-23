@@ -127,9 +127,17 @@ describe('S8 table: Release notes column and No location tier', () => {
     const table = await screen.findByRole('table');
     const headers = within(table).getAllByRole('columnheader').map((h) => h.textContent);
     expect(headers[headers.length - 1]).toBe('Release notes');
-    expect(headers).toHaveLength(11);
-    expect(within(table).getByText('Held; Excluded from statistics; Synthetic caveat')).toBeInTheDocument();
+    // DB clarity: one medium across the filtered rows -> no Medium column (stated once in the summary).
+    expect(headers).toHaveLength(10);
+    expect(headers).not.toContain('Medium');
+    // The row keeps the approved hold / exclusion wording; the caveat text moves to the source
+    // summary (once per source), one keyboard action away from the row.
+    expect(within(table).getByText('Held; Excluded from statistics')).toBeInTheDocument();
+    expect(within(table).queryByText(/Synthetic caveat/)).not.toBeInTheDocument();
+    expect(within(table).getAllByTestId('matrix-map-row-caveat')).toHaveLength(1);
     expect(within(table).getAllByTestId('matrix-map-release-controlled-marker')).toHaveLength(1);
+    const summary = screen.getByTestId('matrix-map-measurement-source-summary');
+    expect(within(summary).getAllByTestId('matrix-map-source-caveat').map((n) => n.textContent)).toContain('Synthetic caveat');
   });
 
   it('shows "No location" (not "Manual") for a null coordinate tier', async () => {

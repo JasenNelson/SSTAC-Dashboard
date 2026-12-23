@@ -31,6 +31,9 @@ export interface MatrixMapSelectionStatsProps {
   ready: boolean;
   // S8 release control: DRA ids excluded from statistics (statistics mode S3).
   excludedDraIds?: ReadonlySet<string>;
+  // DB clarity: true when the rows include a release-controlled source. The displayed / eligible /
+  // excluded counts are then stated even when nothing is excluded; otherwise the panel is unchanged.
+  discloseEligibility?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -44,6 +47,7 @@ export function MatrixMapSelectionStats({
   errorMessage,
   ready,
   excludedDraIds,
+  discloseEligibility = false,
 }: MatrixMapSelectionStatsProps) {
   const [selectedMethod, setSelectedMethod] = useState<string>('recommended');
   const [censoredMethod, setCensoredMethod] = useState<'KM' | 'ROS' | 'DL2'>('KM');
@@ -218,6 +222,15 @@ export function MatrixMapSelectionStats({
         {S3_EXCLUSION_REASON}
       </p>
     </div>
+  ) : discloseEligibility ? (
+    // No release exclusion but release-controlled rows are present: the same three counts, stated
+    // plainly, so eligibility is shown next to the statistics it governs.
+    <p
+      data-testid="matrix-map-stats-eligibility"
+      className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed"
+    >
+      Displayed rows: {result.filteredRows}. Eligible rows: {result.eligibleRows}. Excluded rows: 0.
+    </p>
   ) : null;
 
   // Every displayed row is excluded: nothing to compute, disclose why.

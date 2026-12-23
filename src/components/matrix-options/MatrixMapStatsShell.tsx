@@ -39,6 +39,14 @@ export function MatrixMapStatsShell() {
     (s) => s.status === 'idle' || s.status === 'loading',
   );
   const releasePending = releaseLoading || (rows.length > 0 && rowsRelease.status === 'pending');
+  // Scans the loaded rows (not the filtered ones): when filters hide every controlled row the line
+  // still reads truthfully (displayed rows eligible, 0 excluded). Accepted as is (Leg 1a P3-1).
+  const hasControlledRows = useMemo(
+    () =>
+      rowsRelease.status === 'ok' &&
+      rows.some((row) => row.source_dra_id !== null && row.source_dra_id in rowsRelease.byDraId),
+    [rows, rowsRelease],
+  );
   const excludedDraIds = useMemo(
     () => (rowsRelease.status === 'ok' ? s3DraIdSet(rowsRelease.byDraId) : NO_EXCLUSIONS),
     [rowsRelease],
@@ -59,6 +67,9 @@ export function MatrixMapStatsShell() {
       data-testid="matrix-map-left-panel-stats-shell"
       className="space-y-1"
     >
+      <p className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+        Statistics
+      </p>
       {sourcePositionRows && (
         <div
           data-testid="matrix-map-stats-unavailable"
@@ -96,6 +107,7 @@ export function MatrixMapStatsShell() {
           errorMessage={errorMessage}
           ready={ready}
           excludedDraIds={excludedDraIds}
+          discloseEligibility={hasControlledRows}
         />
       )}
     </div>
