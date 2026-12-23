@@ -7,7 +7,7 @@
 //
 // Plain ASCII only (code point <= 127).
 
-import { useMemo, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import { cn } from '@/utils/cn';
 import {
   COVERAGE_PAGE_SIZE,
@@ -24,8 +24,9 @@ import { useMatrixMapCoverageStore } from '@/stores/matrix-map/coverageStore';
 import {
   MatrixMapSourceSummary,
   SourceOrdinalBadge,
+  RowCaveatDetail,
   hasCaveat,
-  openSourceDetails,
+  rowCaveatDetailId,
   rowReleaseCue,
   sourceKeyOf,
   sourceLabel,
@@ -162,6 +163,15 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
   const retry = useMatrixMapCoverageStore((s) => s.retry);
   const [isExporting, setIsExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
+  // Positions whose caveat disclosure is open (by source occurrence id); see the Measurements table.
+  const [openCaveatRows, setOpenCaveatRows] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleCaveatRow = (rowKey: string) =>
+    setOpenCaveatRows((prev) => {
+      const next = new Set(prev);
+      if (next.has(rowKey)) next.delete(rowKey);
+      else next.add(rowKey);
+      return next;
+    });
 
   const releaseByDra = useMemo(
     () => buildReleaseControlMap(payload?.release_controlled_dras ?? []),
@@ -358,7 +368,8 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
                   const source = sourceByKey.get(sourceKeyOf(row.source_dra_id));
                   const sourceName = source ? sourceLabel(source) : (row.source_dra_title ?? '');
                   return (
-                    <tr key={row.source_occurrence_id} className="bg-white dark:bg-slate-950">
+                    <Fragment key={row.source_occurrence_id}>
+                    <tr className="bg-white dark:bg-slate-950">
                       <td className="px-2 py-2 font-semibold text-slate-800 dark:text-slate-100">{row.sample_station_id}</td>
                       <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
                         {row.date_precision === 'undated' || row.event_date === null ? 'undated' : row.event_date}
@@ -395,8 +406,14 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
                               <button
                                 type="button"
                                 data-testid="matrix-map-coverage-row-caveat"
-                                aria-label={`Show full caveat for source ${source.ordinal}`}
-                                onClick={() => openSourceDetails('coverage', source.ordinal)}
+                                aria-label={`Full caveat for source ${source.ordinal}`}
+                                aria-expanded={openCaveatRows.has(row.source_occurrence_id)}
+                                aria-controls={
+                                  openCaveatRows.has(row.source_occurrence_id)
+                                    ? rowCaveatDetailId('coverage', row.source_occurrence_id)
+                                    : undefined
+                                }
+                                onClick={() => toggleCaveatRow(row.source_occurrence_id)}
                                 className="rounded border border-amber-300 px-1 text-[10px] font-semibold text-amber-800 hover:bg-amber-50 dark:border-amber-700 dark:text-amber-200"
                               >
                                 Caveat
@@ -406,6 +423,14 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
                         )}
                       </td>
                     </tr>
+                    {rowDra && hasCaveat(rowDra) && source && openCaveatRows.has(row.source_occurrence_id) && (
+                      <tr id={rowCaveatDetailId('coverage', row.source_occurrence_id)} className="bg-amber-50/60 dark:bg-amber-950/20">
+                        <td colSpan={COVERAGE_HEADERS.length} className="px-3 py-2">
+                          <RowCaveatDetail item={source} scope="coverage" release={coverageRelease} />
+                        </td>
+                      </tr>
+                    )}
+                    </Fragment>
                   );
                 })}
               </tbody>

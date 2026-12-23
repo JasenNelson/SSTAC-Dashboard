@@ -26,12 +26,15 @@ function row(i: number, dra: string, title: string) {
   };
 }
 
-// Admin sees a held S3 source (150 rows, two pages) plus an ordinary one; the member sees only the
-// ordinary source (the held source is not visible to members).
+// Admin sees four ordinary sources (5 rows each; the first shares the held source's title) and then
+// a held S3 source (150 rows), so the held source is the 5th summary entry (below the entry list's
+// fold) and rows span two pages. The member sees only the first ordinary source.
+const OTHER_DRAS = ['dra-clarity-o2', 'dra-clarity-o3', 'dra-clarity-o4'];
 function rowsFor(role: Stub['role']) {
   const open = Array.from({ length: 5 }, (_, i) => row(i, OPEN_DRA, 'Shared Synthetic Title'));
   if (role === 'member') return open;
-  return [...Array.from({ length: 150 }, (_, i) => row(i, HELD_DRA, 'Shared Synthetic Title')), ...open];
+  const others = OTHER_DRAS.flatMap((dra, n) => Array.from({ length: 5 }, (_, i) => row(i, dra, `Other Synthetic Title ${n + 2}`)));
+  return [...open, ...others, ...Array.from({ length: 150 }, (_, i) => row(i, HELD_DRA, 'Shared Synthetic Title'))];
 }
 
 function dras(role: Stub['role']) {
@@ -83,42 +86,70 @@ test.describe('DB clarity source summary (fixture mode)', () => {
 
     const summary = page.getByTestId('matrix-map-measurement-source-summary');
     await expect(summary).toBeVisible({ timeout: 30_000 });
-    await expect(summary).toContainText('For the 155 filtered measurement rows across all pages.');
-    await expect(summary.getByTestId('matrix-map-source-entry')).toHaveCount(2);
-    const held = summary.getByTestId('matrix-map-source-entry').nth(0);
+    await expect(summary).toContainText('For the 170 filtered measurement rows across all pages.');
+    await expect(summary.getByTestId('matrix-map-source-entry')).toHaveCount(5);
+    const held = summary.getByTestId('matrix-map-source-entry').nth(4);
     await expect(held).toContainText('Held');
     await expect(held).toContainText('Excluded from statistics');
-    await expect(summary.getByTestId('matrix-map-source-entry').nth(1)).toContainText('No release control recorded');
+    await expect(summary.getByTestId('matrix-map-source-entry').nth(0)).toContainText('No release control recorded');
     // The caveat text is not repeated on rows.
     const table = page.getByTestId('matrix-map-measurement-table-scroll');
     await expect(table).not.toContainText(CAVEAT);
     await expect(table.getByTestId('matrix-map-release-controlled-marker').first()).toBeVisible();
-    await expect(table.getByRole('row').nth(1)).toContainText('Held; Excluded from statistics');
+    await expect(table.getByRole('row').filter({ hasText: 'Held; Excluded from statistics' }).first()).toBeVisible();
     await expect(table.getByRole('columnheader', { name: 'Medium' })).toHaveCount(0);
 
-    // Keyboard: focus a row's Caveat control and press Enter -> details open, focus on its summary.
-    const caveatButton = table.getByRole('button', { name: 'Show full caveat for source 1' }).first();
+    // Keyboard: focus a row's Caveat control and press Enter -> a detail row directly under that row
+    // shows the complete caveat (disclosure; focus stays on the control), visible next to it.
+    const caveatButton = table.getByRole('button', { name: 'Full caveat for source 5' }).first();
     await caveatButton.focus();
     await page.keyboard.press('Enter');
-    const details = held.getByTestId('matrix-map-source-details');
-    await expect(details).toHaveAttribute('open', '');
-    await expect(held.getByText('Full caveat and attribution')).toBeFocused();
-    await expect(held.getByTestId('matrix-map-source-caveat')).toHaveText(CAVEAT);
-    // One more keyboard action on the summary closes it again.
+    await expect(caveatButton).toHaveAttribute('aria-expanded', 'true');
+    await expect(caveatButton).toBeFocused();
+    const rowDetail = table.getByTestId('matrix-map-row-caveat-detail');
+    await expect(rowDetail).toHaveCount(1);
+    await expect(rowDetail).toBeInViewport();
+    await expect(rowDetail.getByTestId('matrix-map-row-caveat-text')).toHaveText(CAVEAT);
+    // Same key again closes it.
     await page.keyboard.press('Enter');
-    await expect(details).not.toHaveAttribute('open', '');
+    await expect(caveatButton).toHaveAttribute('aria-expanded', 'false');
+    await expect(rowDetail).toHaveCount(0);
+    // The per-entry details still open with one keyboard action on its summary.
+    const details = held.getByTestId('matrix-map-source-details');
+    await held.getByText('Full caveat and attribution').focus();
+    await page.keyboard.press('Enter');
+    await expect(details).toHaveAttribute('open', '');
+    await expect(held.getByTestId('matrix-map-source-caveat')).toHaveText(CAVEAT);
 
     // Page change: summary scope and badges unchanged.
     const workbench = table.locator('xpath=..');
     await workbench.getByRole('button', { name: 'Next', exact: true }).click();
     await expect(workbench.getByText('Page 2 of 2')).toBeVisible();
-    await expect(summary).toContainText('For the 155 filtered measurement rows across all pages.');
-    await expect(table.getByText('Source 2: Shared Synthetic Title')).toHaveCount(5);
+    await expect(summary).toContainText('For the 170 filtered measurement rows across all pages.');
+    await expect(table.getByText('Source 5: Shared Synthetic Title')).toHaveCount(70);
 
     // Statistics: classification and eligibility shown together.
     const left = page.getByTestId('matrix-map-left-panel-selection-stats');
     await expect(left.getByTestId('matrix-map-left-panel-unclassified-note')).toContainText('Classification does not decide statistical eligibility.');
-    await expect(left.getByTestId('matrix-map-stats-s3-exclusion')).toContainText('Displayed rows: 155. Eligible rows: 5. Excluded rows: 150.', { timeout: 30_000 });
+    await expect(left.getByTestId('matrix-map-stats-s3-exclusion')).toContainText('Displayed rows: 170. Eligible rows: 20. Excluded rows: 150.', { timeout: 30_000 });
+    expect(stub.unknownRpcs).toEqual([]);
+  });
+
+  test('admin, constrained height with filters expanded: the row caveat detail is visible next to its control', async ({ page }, testInfo) => {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    const stub: Stub = { role: 'admin', unknownRpcs: [] };
+    await stubRpcs(page, stub);
+    await openAndSelect(page, testInfo);
+    const table = page.getByTestId('matrix-map-measurement-table-scroll');
+    await expect(table).toBeVisible({ timeout: 30_000 });
+    await page.getByRole('button', { name: /Map & Data Filters/ }).click();
+    const caveatButton = table.getByRole('button', { name: 'Full caveat for source 5' }).first();
+    await caveatButton.focus();
+    await page.keyboard.press('Enter');
+    await expect(caveatButton).toBeInViewport();
+    const rowDetail = table.getByTestId('matrix-map-row-caveat-detail');
+    await expect(rowDetail).toBeInViewport();
+    await expect(rowDetail.getByTestId('matrix-map-row-caveat-text')).toHaveText(CAVEAT);
     expect(stub.unknownRpcs).toEqual([]);
   });
 

@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import { Maximize2, Minimize2, Search, X, ChevronDown, ChevronUp } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
 import { checkCurrentUserAdminStatus } from '@/lib/admin-utils';
@@ -43,8 +43,9 @@ import {
   MatrixMapSourceSummary,
   SourceOrdinalBadge,
   buildSourceIndex,
+  RowCaveatDetail,
   hasCaveat,
-  openSourceDetails,
+  rowCaveatDetailId,
   rowReleaseCue,
   sourceKeyOf,
   sourceLabel,
@@ -991,6 +992,17 @@ function MeasurementTable({
   // while the release state is reloading: a newer snapshot may have changed or removed what these
   // rows show, so they say "Checking release state" until refetched (luna M8 P2-1).
   const rowsRelease = useDisplayedRowsRelease();
+  // Rows whose caveat disclosure is open (by row key). Opening one shows the complete caveat and
+  // attribution in a detail row directly under it; focus stays on the toggle button.
+  const [openCaveatRows, setOpenCaveatRows] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleCaveatRow = (rowKey: string) =>
+    setOpenCaveatRows((prev) => {
+      const next = new Set(prev);
+      if (next.has(rowKey)) next.delete(rowKey);
+      else next.add(rowKey);
+      return next;
+    });
+  const columnCount = tableHeaders(showMedium).length;
   // Fail closed (sol final P2): release-controlled rows must never look ordinary. The per-row
   // release cell is trusted only when the rows came with their release map ('ok') or the
   // deployment is baseline; otherwise every row says the state is not known.
@@ -1046,9 +1058,11 @@ function MeasurementTable({
             const isReleaseControlled = rowDra !== undefined;
             const source = sourceIndex.get(sourceKeyOf(row.source_dra_id));
             const sourceName = source ? sourceLabel(source) : (row.source_dra_title ?? '');
+            const caveatOpen = openCaveatRows.has(rowKey);
+            const showCaveatToggle = releaseKnown && rowDra !== undefined && hasCaveat(rowDra) && source !== undefined;
             return (
+              <Fragment key={rowKey}>
               <tr
-                key={rowKey}
                 className={cn(
                   'cursor-pointer bg-white hover:bg-blue-50 dark:bg-slate-950 dark:hover:bg-blue-950/40',
                   active && 'bg-blue-50 dark:bg-blue-950/40',
@@ -1145,10 +1159,12 @@ function MeasurementTable({
                           <button
                             type="button"
                             data-testid="matrix-map-row-caveat"
-                            aria-label={`Show full caveat for source ${source.ordinal}`}
+                            aria-label={`Full caveat for source ${source.ordinal}`}
+                            aria-expanded={caveatOpen}
+                            aria-controls={caveatOpen ? rowCaveatDetailId('measurements', rowKey) : undefined}
                             onClick={(event) => {
                               event.stopPropagation();
-                              openSourceDetails('measurements', source.ordinal);
+                              toggleCaveatRow(rowKey);
                             }}
                             className="rounded border border-amber-300 px-1 text-[10px] font-semibold text-amber-800 hover:bg-amber-50 dark:border-amber-700 dark:text-amber-200"
                           >
@@ -1167,6 +1183,14 @@ function MeasurementTable({
                   )}
                 </td>
               </tr>
+              {showCaveatToggle && caveatOpen && source && (
+                <tr id={rowCaveatDetailId('measurements', rowKey)} className="bg-amber-50/60 dark:bg-amber-950/20">
+                  <td colSpan={columnCount} className="px-3 py-2">
+                    <RowCaveatDetail item={source} scope="measurements" release={rowsRelease} />
+                  </td>
+                </tr>
+              )}
+              </Fragment>
             );
           })}
         </tbody>

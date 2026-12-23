@@ -6,9 +6,11 @@
 // is now shown ONCE per source here, keyed by source identity (source_dra_id) within the current
 // response -- never by title alone, so two sources that share a title stay separate. Rows carry a
 // short ordinal badge that points back to their source entry, plus the visible hold / exclusion
-// cue. The complete, unaltered caveat and attribution sit in a native <details> element: one
-// keyboard action (Enter or Space on its summary) opens it, and a row's "Caveat" button opens and
-// focuses it directly.
+// cue. The complete, unaltered caveat and attribution sit in a native <details> element per entry
+// (one keyboard action: Enter or Space on its summary), and a row's "Caveat" button is a standard
+// disclosure (aria-expanded / aria-controls) that shows the same content in a detail row directly
+// under that row. Focus stays on the button, so no scrolling or focus move is needed (project
+// scroll-authority rule: no raw scroll APIs in matrix-options product code).
 //
 // Release state is taken only from the release map read with the rows (RowsReleaseState). Pending
 // and unknown states are labelled and never shown as "no release control". Release vocabulary is
@@ -129,21 +131,16 @@ export function hasCaveat(dra: ReleaseControlledDra | null): boolean {
   return Boolean(dra && dra.release_caveat && dra.release_caveat.trim() !== '');
 }
 
-export function sourceDetailsId(scope: string, ordinal: number): string {
-  return `matrix-map-source-${scope}-${ordinal}-details`;
-}
-
-/** Open a source entry's details and move focus to its summary (one action from a row). */
-export function openSourceDetails(scope: string, ordinal: number): void {
-  if (typeof document === 'undefined') return;
-  const details = document.getElementById(sourceDetailsId(scope, ordinal));
-  if (!(details instanceof HTMLDetailsElement)) return;
-  details.open = true;
-  const summary = details.querySelector('summary');
-  if (summary instanceof HTMLElement) {
-    summary.focus();
-    if (typeof summary.scrollIntoView === 'function') summary.scrollIntoView({ block: 'nearest' });
-  }
+/**
+ * DOM id for a row's caveat detail row (aria-controls target); scope keeps the two tables apart.
+ * Collision-free: letters and digits are kept, every other character (including '_') becomes
+ * _<hex code>_, so two different row keys never share an id.
+ */
+export function rowCaveatDetailId(scope: 'measurements' | 'coverage', rowKey: string): string {
+  const encoded = Array.from(rowKey)
+    .map((ch) => (/^[A-Za-z0-9]$/.test(ch) ? ch : `_${ch.codePointAt(0)!.toString(16)}_`))
+    .join('');
+  return `matrix-map-${scope}-caveat-${encoded}`;
 }
 
 const BADGE = 'rounded px-1 py-0.5 text-[10px] font-semibold uppercase tracking-wide';
@@ -187,6 +184,88 @@ export function ReleaseBadges({ kind, dra }: { kind: SourceReleaseKind; dra: Rel
 export interface SourceSummaryItem extends SourceEntry {
   /** Set when the title is not available in this response scope (e.g. only the current page). */
   titleNote?: string;
+}
+
+function SourceDetailsBody({
+  item,
+  scope,
+  kind,
+  dra,
+  showRelease,
+  caveatTestId,
+}: {
+  item: SourceSummaryItem;
+  scope: 'measurements' | 'coverage';
+  kind: SourceReleaseKind;
+  dra: ReleaseControlledDra | null;
+  showRelease: boolean;
+  caveatTestId: string;
+}) {
+  return (
+    <dl className="mt-1 space-y-1 pl-3">
+      <div>
+        <dt className="font-semibold">Source title</dt>
+        <dd className="whitespace-pre-wrap">
+          {item.draId === null
+            ? NO_SOURCE_LABEL
+            : item.title ?? (item.titleNote ? `Not available: ${item.titleNote}` : 'Not provided in this response')}
+        </dd>
+      </div>
+      {scope === 'measurements' && (
+        <div>
+          <dt className="font-semibold">Citation</dt>
+          <dd className="whitespace-pre-wrap">{item.citation ?? 'Not provided in this response'}</dd>
+        </div>
+      )}
+      {showRelease && (
+        <div>
+          <dt className="font-semibold">Release caveat</dt>
+          <dd data-testid={caveatTestId} className="whitespace-pre-wrap">
+            {kind === 'controlled'
+              ? hasCaveat(dra) ? dra!.release_caveat : 'No release caveat recorded'
+              : kind === 'none'
+                ? NO_RELEASE_CONTROL_LABEL
+                : kind === 'pending'
+                  ? RELEASE_PENDING_LABEL
+                  : RELEASE_UNKNOWN_LABEL}
+          </dd>
+        </div>
+      )}
+    </dl>
+  );
+}
+
+/**
+ * Content of a row's caveat detail row: the source's release cues plus its complete caveat and
+ * attribution (same content as the summary entry's details). Rendered only for a release-controlled
+ * row whose caveat is not blank, so release wording always applies here.
+ */
+export function RowCaveatDetail({
+  item,
+  scope,
+  release,
+}: {
+  item: SourceSummaryItem;
+  scope: 'measurements' | 'coverage';
+  release: RowsReleaseState;
+}) {
+  const { kind, dra } = sourceReleaseOf(item.draId, release);
+  return (
+    <div data-testid="matrix-map-row-caveat-detail" className="space-y-1 text-[11px] text-slate-700 dark:text-slate-200">
+      <p className="font-semibold">
+        Source {item.ordinal}: {sourceLabel(item)}
+      </p>
+      <ReleaseBadges kind={kind} dra={dra} />
+      <SourceDetailsBody
+        item={item}
+        scope={scope}
+        kind={kind}
+        dra={dra}
+        showRelease
+        caveatTestId="matrix-map-row-caveat-text"
+      />
+    </div>
+  );
 }
 
 export function MatrixMapSourceSummary({
@@ -242,43 +321,20 @@ export function MatrixMapSourceSummary({
               </div>
               {showRelease && <ReleaseBadges kind={kind} dra={dra} />}
               <details
-                id={sourceDetailsId(scope, item.ordinal)}
                 data-testid="matrix-map-source-details"
                 className="text-[11px] text-slate-600 dark:text-slate-300"
               >
                 <summary className="cursor-pointer font-semibold text-blue-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:text-blue-300">
                   {showRelease ? 'Full caveat and attribution' : 'Attribution'}
                 </summary>
-                <dl className="mt-1 space-y-1 pl-3">
-                  <div>
-                    <dt className="font-semibold">Source title</dt>
-                    <dd className="whitespace-pre-wrap">
-                      {item.draId === null
-                        ? NO_SOURCE_LABEL
-                        : item.title ?? (item.titleNote ? `Not available: ${item.titleNote}` : 'Not provided in this response')}
-                    </dd>
-                  </div>
-                  {scope === 'measurements' && (
-                    <div>
-                      <dt className="font-semibold">Citation</dt>
-                      <dd className="whitespace-pre-wrap">{item.citation ?? 'Not provided in this response'}</dd>
-                    </div>
-                  )}
-                  {showRelease && (
-                  <div>
-                    <dt className="font-semibold">Release caveat</dt>
-                    <dd data-testid="matrix-map-source-caveat" className="whitespace-pre-wrap">
-                      {kind === 'controlled'
-                        ? hasCaveat(dra) ? dra!.release_caveat : 'No release caveat recorded'
-                        : kind === 'none'
-                          ? NO_RELEASE_CONTROL_LABEL
-                          : kind === 'pending'
-                            ? RELEASE_PENDING_LABEL
-                            : RELEASE_UNKNOWN_LABEL}
-                    </dd>
-                  </div>
-                  )}
-                </dl>
+                <SourceDetailsBody
+                  item={item}
+                  scope={scope}
+                  kind={kind}
+                  dra={dra}
+                  showRelease={showRelease}
+                  caveatTestId="matrix-map-source-caveat"
+                />
               </details>
             </li>
           );

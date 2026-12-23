@@ -180,6 +180,24 @@ describe('N1 coverage in the right panel', () => {
     expect(within(view).queryByText(/dra-syn-2/)).not.toBeInTheDocument();
   });
 
+  it('row Caveat control is a disclosure: complete caveat in a detail row directly under that position', async () => {
+    renderPanel();
+    select(['sample-a']);
+    const view = await openCoverage();
+    const rows = within(view).getAllByRole('row').slice(1);
+    const button = within(rows[0]).getByTestId('matrix-map-coverage-row-caveat');
+    expect(button).toHaveAttribute('aria-expanded', 'false');
+    button.focus();
+    fireEvent.click(button);
+    expect(button).toHaveAttribute('aria-expanded', 'true');
+    expect(document.activeElement).toBe(button);
+    const detail = document.getElementById(button.getAttribute('aria-controls')!)!;
+    expect(rows[0].nextElementSibling).toBe(detail);
+    expect(within(detail).getByTestId('matrix-map-row-caveat-text').textContent).toBe('Synthetic caveat');
+    fireEvent.click(button);
+    expect(within(view).queryByTestId('matrix-map-row-caveat-detail')).toBeNull();
+  });
+
   it('single DRA: no per-DRA list', async () => {
     renderPanel();
     select(['sample-a']);

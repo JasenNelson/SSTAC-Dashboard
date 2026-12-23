@@ -20,7 +20,7 @@ import {
   RELEASE_UNKNOWN_LABEL,
   UNTITLED_SOURCE_LABEL,
   buildSourceIndex,
-  openSourceDetails,
+  rowCaveatDetailId,
   sourceReleaseOf,
 } from '../MatrixMapSourceSummary';
 import { coverageSourceItems, COVERAGE_TITLE_NOT_ON_PAGE } from '../MatrixMapCoverageView';
@@ -148,6 +148,13 @@ describe('source index and release kinds (pure helpers)', () => {
     expect(sourceReleaseOf('dra-held', { status: 'ok', byDraId: map }).kind).toBe('controlled');
   });
 
+  it('row caveat detail ids are collision-free', () => {
+    expect(rowCaveatDetailId('measurements', 'a:b')).not.toBe(rowCaveatDetailId('measurements', 'a.b'));
+    expect(rowCaveatDetailId('measurements', 'a_b')).not.toBe(rowCaveatDetailId('measurements', 'a b'));
+    expect(rowCaveatDetailId('measurements', 'k1')).not.toBe(rowCaveatDetailId('coverage', 'k1'));
+    expect(rowCaveatDetailId('coverage', 'x-1:2')).toMatch(/^[A-Za-z0-9_-]+$/);
+  });
+
   it('coverage: source list from the whole response, titles labelled page-only', () => {
     const items = coverageSourceItems(
       [{ source_dra_id: 'dra-1' }, { source_dra_id: 'dra-2' }],
@@ -197,18 +204,41 @@ describe('Measurements: once-per-source disclosure (admin view of a held S3 sour
     expect(within(table).queryByRole('columnheader', { name: 'Medium' })).not.toBeInTheDocument();
   });
 
-  it('a row Caveat button opens the source details and moves focus there (one keyboard action)', async () => {
-    answerWithRelease([wireRow()], [HELD_S3]);
+  it('a row Caveat control is a disclosure: the complete caveat appears directly under that row (one action)', async () => {
+    // The held source is the 5th source, so its summary entry may be below the list's fold; the
+    // row disclosure does not depend on that.
+    const others = ['dra-a', 'dra-b', 'dra-c', 'dra-d'].map((id) =>
+      wireRow({ source_dra_id: id, source_dra_title: `Title ${id}`, sample_id: 'sample-b' }),
+    );
+    answerWithRelease([...others, wireRow(), wireRow({ value: 9 })], [HELD_S3]);
     renderRight();
     const table = await screen.findByRole('table');
-    const button = within(table).getByRole('button', { name: 'Show full caveat for source 1' });
+    const [button, second] = within(table).getAllByRole('button', { name: 'Full caveat for source 5' });
+    expect(button).toHaveAttribute('aria-expanded', 'false');
+    // Collapsed: no aria-controls pointing at an element that is not mounted.
+    expect(button).not.toHaveAttribute('aria-controls');
     const panSeq = useMatrixMapSelectionStore.getState().panRequestSeq;
+    button.focus();
     fireEvent.click(button);
-    const details = screen.getByTestId('matrix-map-source-details') as HTMLDetailsElement;
-    expect(details.open).toBe(true);
-    expect(document.activeElement).toBe(details.querySelector('summary'));
-    // The caveat control does not also trigger the row's select / pan action.
+    expect(button).toHaveAttribute('aria-expanded', 'true');
+    // Focus stays on the control; nothing is scrolled or refocused.
+    expect(document.activeElement).toBe(button);
+    const detail = document.getElementById(button.getAttribute('aria-controls')!)!;
+    expect(detail.tagName).toBe('TR');
+    // The detail row is the row right after the clicked row.
+    expect(button.closest('tr')!.nextElementSibling).toBe(detail);
+    expect(within(detail).getByTestId('matrix-map-row-caveat-text').textContent).toBe(CAVEAT);
+    expect(detail).toHaveTextContent('Synthetic citation A');
+    expect(detail).toHaveTextContent('Source 5: Shared Title');
+    // Only the opened row shows it; the other held row stays compact.
+    expect(second).toHaveAttribute('aria-expanded', 'false');
+    expect(within(table).getAllByTestId('matrix-map-row-caveat-detail')).toHaveLength(1);
+    // The control does not also trigger the row's select / pan action.
     expect(useMatrixMapSelectionStore.getState().panRequestSeq).toBe(panSeq);
+    // A second activation closes it.
+    fireEvent.click(button);
+    expect(button).toHaveAttribute('aria-expanded', 'false');
+    expect(within(table).queryByTestId('matrix-map-row-caveat-detail')).not.toBeInTheDocument();
   });
 
   it('DL Flag shows the qualifier and the stored detection limit when present', async () => {
@@ -226,10 +256,6 @@ describe('Measurements: once-per-source disclosure (admin view of a held S3 sour
     expect(within(withQualifier).getByText('DL 0.05').parentElement?.textContent).toMatch(/^< DL 0\.05$/);
     expect(within(noQualifier).getByTestId('matrix-map-row-detection-limit').textContent).toBe('DL 0.2');
     expect(within(detect).queryByTestId('matrix-map-row-detection-limit')).not.toBeInTheDocument();
-  });
-
-  it('openSourceDetails is a no-op for an unknown entry (no throw)', () => {
-    expect(() => openSourceDetails('measurements', 99)).not.toThrow();
   });
 
   it('mixed selection: same-title sources stay separate and each row keeps its own source and cue', async () => {
