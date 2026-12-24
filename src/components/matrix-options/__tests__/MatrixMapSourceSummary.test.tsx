@@ -18,11 +18,10 @@ import {
   NO_SOURCE_LABEL,
   RELEASE_PENDING_LABEL,
   RELEASE_UNKNOWN_LABEL,
-  UNTITLED_SOURCE_LABEL,
   buildSourceIndex,
-  rowCaveatDetailId,
   sourceReleaseOf,
 } from '../MatrixMapSourceSummary';
+import { recordButtonId, recordRegionId } from '../MatrixMapRecordDetail';
 import { coverageSourceItems, COVERAGE_TITLE_NOT_ON_PAGE } from '../MatrixMapCoverageView';
 
 const rpcMock = vi.fn();
@@ -133,8 +132,10 @@ describe('source index and release kinds (pure helpers)', () => {
       />,
     );
     const summary = screen.getByTestId('summary');
-    expect(within(summary).getAllByText(UNTITLED_SOURCE_LABEL).length).toBeGreaterThan(0);
-    expect(within(summary).getAllByText(NO_SOURCE_LABEL).length).toBeGreaterThan(0);
+    // A source without a title gets the local label "Source N" and says why; never its id.
+    const names = within(summary).getAllByTestId('matrix-map-source-name').map((n) => n.textContent);
+    expect(names).toEqual(['Source 1', NO_SOURCE_LABEL]);
+    expect(summary).toHaveTextContent('title not provided in this response');
     expect(summary.textContent).not.toContain('dra-untitled');
   });
 
@@ -148,11 +149,12 @@ describe('source index and release kinds (pure helpers)', () => {
     expect(sourceReleaseOf('dra-held', { status: 'ok', byDraId: map }).kind).toBe('controlled');
   });
 
-  it('row caveat detail ids are collision-free', () => {
-    expect(rowCaveatDetailId('measurements', 'a:b')).not.toBe(rowCaveatDetailId('measurements', 'a.b'));
-    expect(rowCaveatDetailId('measurements', 'a_b')).not.toBe(rowCaveatDetailId('measurements', 'a b'));
-    expect(rowCaveatDetailId('measurements', 'k1')).not.toBe(rowCaveatDetailId('coverage', 'k1'));
-    expect(rowCaveatDetailId('coverage', 'x-1:2')).toMatch(/^[A-Za-z0-9_-]+$/);
+  it('record button ids are collision-free and DOM-safe; each table has one details region', () => {
+    expect(recordButtonId('measurements', 'a:b')).not.toBe(recordButtonId('measurements', 'a.b'));
+    expect(recordButtonId('measurements', 'a_b')).not.toBe(recordButtonId('measurements', 'a b'));
+    expect(recordButtonId('measurements', 'k1')).not.toBe(recordButtonId('coverage', 'k1'));
+    expect(recordButtonId('coverage', 'x-1:2#0')).toMatch(/^[A-Za-z0-9_-]+$/);
+    expect(recordRegionId('measurements')).not.toBe(recordRegionId('coverage'));
   });
 
   it('coverage: source list from the whole response, titles labelled page-only', () => {
@@ -173,7 +175,7 @@ describe('Measurements: once-per-source disclosure (admin view of a held S3 sour
     resetStores();
   });
 
-  it('shows hold and exclusion once per source, the complete caveat in details, a short cue per row', async () => {
+  it('shows hold and exclusion once per source, the complete caveat in details, one shared statement for uniform rows', async () => {
     answerWithRelease(
       [wireRow(), wireRow({ value: 6 }), wireRow({ sample_id: 'sample-b', sample_station_id: 'STA-2' })],
       [HELD_S3],
@@ -181,67 +183,66 @@ describe('Measurements: once-per-source disclosure (admin view of a held S3 sour
     renderRight();
     const table = await screen.findByRole('table');
     const summary = screen.getByTestId('matrix-map-measurement-source-summary');
+    expect(within(summary).getByRole('heading', { name: 'What to know about these results' })).toBeInTheDocument();
     expect(within(summary).getAllByTestId('matrix-map-source-entry')).toHaveLength(1);
-    for (const cue of ['Release-controlled', 'Held', 'Excluded from statistics', 'Caveat applies']) {
-      expect(within(summary).getByText(cue)).toBeInTheDocument();
-    }
+    // Each restriction is its own badge element (never read from concatenated text).
+    expect(within(summary).getAllByTestId('matrix-map-source-badge').map((b) => b.textContent)).toEqual([
+      'Release-controlled', 'On hold', 'Excluded from statistics', 'Caveat applies',
+    ]);
     expect(summary).toHaveTextContent('For the 3 filtered measurement rows across all pages. Medium: sediment (same for every row).');
-    // Complete, unaltered caveat and the attribution, in a closed <details>.
+    // Uniform restriction: stated once in the notes, not repeated on rows.
+    expect(screen.getByTestId('matrix-map-measurement-source-summary-notes')).toHaveTextContent('All 3 rows: On hold; Excluded from statistics.');
+    // Complete, unaltered caveat and the attribution under technical details, in a closed <details>.
     const details = within(summary).getByTestId('matrix-map-source-details') as HTMLDetailsElement;
     expect(details.open).toBe(false);
     expect(within(details).getByTestId('matrix-map-source-caveat').textContent).toBe(CAVEAT);
     expect(details).toHaveTextContent('Synthetic citation A');
-    // Rows: visible controlled cue, no caveat text, per-row coordinate quality kept and approximate.
+    expect(details).toHaveTextContent('Technical details');
     const rows = within(table).getAllByRole('row').slice(1);
     expect(rows).toHaveLength(3);
     for (const row of rows) {
-      expect(within(row).getByTestId('matrix-map-release-controlled-marker')).toBeInTheDocument();
-      expect(within(row).getByText('Held; Excluded from statistics')).toBeInTheDocument();
-      expect(within(row).getByText('Centroid')).toBeInTheDocument();
-      expect(within(row).getByText('(approximate)')).toBeInTheDocument();
+      expect(within(row).queryByTestId('matrix-map-row-release-cue')).not.toBeInTheDocument();
+      expect(within(row).getByTestId('matrix-map-row-details')).toBeInTheDocument();
       expect(row.textContent).not.toContain('Synthetic caveat');
     }
     expect(within(table).queryByRole('columnheader', { name: 'Medium' })).not.toBeInTheDocument();
+    expect(within(table).queryByRole('columnheader', { name: 'Source' })).not.toBeInTheDocument();
   });
 
-  it('a row Caveat control is a disclosure: the complete caveat appears directly under that row (one action)', async () => {
-    // The held source is the 5th source, so its summary entry may be below the list's fold; the
-    // row disclosure does not depend on that.
+  it('a row Details control opens one record details region with the complete caveat (one action), and closes it again', async () => {
     const others = ['dra-a', 'dra-b', 'dra-c', 'dra-d'].map((id) =>
       wireRow({ source_dra_id: id, source_dra_title: `Title ${id}`, sample_id: 'sample-b' }),
     );
     answerWithRelease([...others, wireRow(), wireRow({ value: 9 })], [HELD_S3]);
     renderRight();
     const table = await screen.findByRole('table');
-    const [button, second] = within(table).getAllByRole('button', { name: 'Full caveat for source 5' });
+    const button = within(table).getByRole('button', { name: /^Details for row 5: / });
+    const second = within(table).getByRole('button', { name: /^Details for row 6: / });
     expect(button).toHaveAttribute('aria-expanded', 'false');
-    // Collapsed: no aria-controls pointing at an element that is not mounted.
-    expect(button).not.toHaveAttribute('aria-controls');
+    // aria-controls always names the (hidden) details region, a valid unique element.
+    const region = document.getElementById(button.getAttribute('aria-controls')!)!;
+    expect(region).not.toBeNull();
+    expect(region).not.toBeVisible();
     const panSeq = useMatrixMapSelectionStore.getState().panRequestSeq;
     button.focus();
     fireEvent.click(button);
     expect(button).toHaveAttribute('aria-expanded', 'true');
-    // Focus stays on the control; nothing is scrolled or refocused.
-    expect(document.activeElement).toBe(button);
-    const detail = document.getElementById(button.getAttribute('aria-controls')!)!;
-    expect(detail.tagName).toBe('TR');
-    // The detail row is the row right after the clicked row.
-    expect(button.closest('tr')!.nextElementSibling).toBe(detail);
-    expect(within(detail).getByTestId('matrix-map-row-caveat-text').textContent).toBe(CAVEAT);
-    expect(detail).toHaveTextContent('Synthetic citation A');
-    expect(detail).toHaveTextContent('Source 5: Shared Title');
-    // Only the opened row shows it; the other held row stays compact.
+    expect(region).toBeVisible();
+    // Focus moves to the start of the details (no scrolling API).
+    expect(document.activeElement?.id).toBe(`${recordRegionId('measurements')}-heading`);
+    expect(within(region).getByTestId('matrix-map-record-caveat-text').textContent).toBe(CAVEAT);
+    expect(region).toHaveTextContent('Synthetic citation A');
+    expect(region).toHaveTextContent('Shared Title');
     expect(second).toHaveAttribute('aria-expanded', 'false');
-    expect(within(table).getAllByTestId('matrix-map-row-caveat-detail')).toHaveLength(1);
-    // The control does not also trigger the row's select / pan action.
+    // Reading never pans the map.
     expect(useMatrixMapSelectionStore.getState().panRequestSeq).toBe(panSeq);
-    // A second activation closes it.
     fireEvent.click(button);
     expect(button).toHaveAttribute('aria-expanded', 'false');
-    expect(within(table).queryByTestId('matrix-map-row-caveat-detail')).not.toBeInTheDocument();
+    expect(region).not.toBeVisible();
+    expect(document.activeElement).toBe(button);
   });
 
-  it('DL Flag shows the qualifier and the stored detection limit when present', async () => {
+  it('Result shows "<limit" only for a consistent non-detect; the received fields are in the record details', async () => {
     answerWithRelease(
       [
         wireRow({ censored: true, qualifier: '<', detection_limit: 0.05, value: 0.05 }),
@@ -252,13 +253,16 @@ describe('Measurements: once-per-source disclosure (admin view of a held S3 sour
     );
     renderRight();
     const table = await screen.findByRole('table');
-    const [withQualifier, noQualifier, detect] = within(table).getAllByRole('row').slice(1);
-    expect(within(withQualifier).getByText('DL 0.05').parentElement?.textContent).toMatch(/^< DL 0\.05$/);
-    expect(within(noQualifier).getByTestId('matrix-map-row-detection-limit').textContent).toBe('DL 0.2');
-    expect(within(detect).queryByTestId('matrix-map-row-detection-limit')).not.toBeInTheDocument();
+    const results = within(table).getAllByTestId('matrix-map-row-result').map((n) => n.textContent);
+    expect(results).toEqual(['<0.05', 'Check result', '3']);
+    fireEvent.click(within(table).getByRole('button', { name: /^Details for row 1: / }));
+    const region = screen.getByTestId('matrix-map-measurements-record-detail');
+    expect(within(region).getByTestId('matrix-map-record-detection-limit')).toHaveTextContent('0.05');
+    expect(within(region).getByTestId('matrix-map-record-value')).toHaveTextContent('0.05');
+    expect(region).toHaveTextContent('Censored (below the detection limit)');
   });
 
-  it('mixed selection: same-title sources stay separate and each row keeps its own source and cue', async () => {
+  it('mixed selection: same-title sources stay separate and each affected row keeps its own source and cue', async () => {
     answerWithRelease(
       [
         wireRow(),
@@ -271,24 +275,25 @@ describe('Measurements: once-per-source disclosure (admin view of a held S3 sour
     const summary = screen.getByTestId('matrix-map-measurement-source-summary');
     const entries = within(summary).getAllByTestId('matrix-map-source-entry');
     expect(entries).toHaveLength(2);
-    expect(within(entries[0]).getByText('Held')).toBeInTheDocument();
-    expect(within(entries[1]).getAllByText(NO_RELEASE_CONTROL_LABEL).length).toBeGreaterThan(0);
-    expect(within(entries[1]).queryByText('Held')).not.toBeInTheDocument();
-    // Medium varies -> explicit Medium column, and no "same for every row" claim.
+    expect(within(entries[0]).getAllByTestId('matrix-map-source-badge').map((b) => b.textContent)).toContain('On hold');
+    expect(within(entries[1]).getAllByTestId('matrix-map-source-badge').map((b) => b.textContent)).toEqual([NO_RELEASE_CONTROL_LABEL]);
+    expect(entries[1]).toHaveTextContent('same title as Source 1; a different source');
+    // Medium and Source vary -> explicit columns, and no "same for every row" claim.
     expect(within(table).getByRole('columnheader', { name: 'Medium' })).toBeInTheDocument();
+    expect(within(table).getByRole('columnheader', { name: 'Source' })).toBeInTheDocument();
     expect(summary.textContent).not.toContain('same for every row');
     const [held, open] = within(table).getAllByRole('row').slice(1);
     expect(within(held).getByText('Source 1: Shared Title')).toBeInTheDocument();
     expect(within(open).getByText('Source 2: Shared Title')).toBeInTheDocument();
-    expect(within(open).queryByTestId('matrix-map-release-controlled-marker')).not.toBeInTheDocument();
-    expect(within(open).queryByTestId('matrix-map-row-caveat')).not.toBeInTheDocument();
+    expect(within(held).getByTestId('matrix-map-row-release-cue')).toHaveTextContent('On hold; Excluded from statistics');
+    expect(within(open).queryByTestId('matrix-map-row-release-cue')).not.toBeInTheDocument();
   });
 
   it('member view of the same selection (no release-controlled source visible): attribution only', async () => {
     answerWithRelease([wireRow({ source_dra_id: 'dra-public', source_dra_title: 'Public Title' })], []);
     renderRight();
     const table = await screen.findByRole('table');
-    expect(within(table).queryByTestId('matrix-map-release-controlled-marker')).not.toBeInTheDocument();
+    expect(within(table).queryByTestId('matrix-map-row-release-cue')).not.toBeInTheDocument();
     const summary = screen.getByTestId('matrix-map-measurement-source-summary');
     expect(summary).toHaveTextContent('Public Title');
     expect(summary.textContent).not.toMatch(/release|held|excluded from statistics|caveat/i);
@@ -311,7 +316,7 @@ describe('Measurements: once-per-source disclosure (admin view of a held S3 sour
     expect(within(summary).queryByTestId('matrix-map-source-caveat')).not.toBeInTheDocument();
   });
 
-  it('coverage: a source on this page without a title is untitled, not "not shown on this page"', () => {
+  it('coverage: a source on this page without a title says so, not "not shown on this page"', () => {
     const items = coverageSourceItems(
       [{ source_dra_id: 'dra-1' }],
       [{ source_dra_id: 'dra-1', source_dra_title: null }],
@@ -321,7 +326,8 @@ describe('Measurements: once-per-source disclosure (admin view of a held S3 sour
       <MatrixMapSourceSummary scope="coverage" testId="cov1" heading="Sources in this view" scopeText="s" items={items} release={{ status: 'ok', byDraId: {} }} />,
     );
     const entry = within(screen.getByTestId('cov1')).getByTestId('matrix-map-source-entry');
-    expect(entry).toHaveTextContent(UNTITLED_SOURCE_LABEL);
+    expect(within(entry).getByTestId('matrix-map-source-name')).toHaveTextContent('Source 1');
+    expect(entry).toHaveTextContent('title not provided in this response');
     expect(entry.textContent).not.toContain(COVERAGE_TITLE_NOT_ON_PAGE);
   });
 
@@ -336,7 +342,7 @@ describe('Measurements: once-per-source disclosure (admin view of a held S3 sour
     const entries = within(screen.getByTestId('cov')).getAllByTestId('matrix-map-source-entry');
     expect(entries[1]).toHaveTextContent('Source 2');
     expect(entries[1]).toHaveTextContent(COVERAGE_TITLE_NOT_ON_PAGE);
-    expect(entries[1].textContent).not.toContain(UNTITLED_SOURCE_LABEL);
+    expect(entries[1].textContent).not.toContain('Untitled');
     expect(entries[1].textContent).not.toContain('dra-2');
   });
 
@@ -352,7 +358,7 @@ describe('Measurements: once-per-source disclosure (admin view of a held S3 sour
     const summary = screen.getByTestId('matrix-map-measurement-source-summary');
     expect(within(summary).getAllByText(RELEASE_UNKNOWN_LABEL).length).toBeGreaterThan(0);
     expect(within(summary).queryByText(NO_RELEASE_CONTROL_LABEL)).not.toBeInTheDocument();
-    expect(within(table).getByTestId('matrix-map-release-unknown').textContent).toBe('Release state unknown');
+    expect(within(table).getByTestId('matrix-map-row-release-cue').textContent).toBe('Release state unknown');
   });
 
   it('release state pending: summary says checking, not unrestricted', async () => {

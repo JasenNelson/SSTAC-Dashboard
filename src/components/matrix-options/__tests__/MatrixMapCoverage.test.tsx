@@ -133,9 +133,10 @@ describe('N1 coverage in the right panel', () => {
     renderPanel();
     select(['sample-a']);
     const view = await openCoverage();
-    for (const header of ['Sample', 'Date', 'Analyte (as printed)', 'Catalog substance', 'Status', 'Printed / stored', 'Source DRA', 'Release notes']) {
-      expect(within(view).getByRole('columnheader', { name: header })).toBeInTheDocument();
-    }
+    // One source in the response: no Source column; no Release notes column (stated once instead).
+    expect(within(view).getAllByRole('columnheader').map((h) => h.textContent)).toEqual([
+      'Sample', 'Date', 'Analyte (as printed)', 'Catalog substance', 'Status', 'Printed / stored', 'Details',
+    ]);
     const rows = within(view).getAllByRole('row').slice(1);
     expect(rows).toHaveLength(3);
     expect(within(rows[0]).getByText(MEASURED_STATUS)).toBeInTheDocument();
@@ -146,13 +147,14 @@ describe('N1 coverage in the right panel', () => {
     expect(within(rows[1]).getByText('No catalog binding for this record')).toBeInTheDocument();
     expect(within(rows[2]).getByText(LT_STATUS)).toBeInTheDocument();
     expect(within(rows[2]).getByText('<0.050 mg/kg (printed)')).toBeInTheDocument();
-    // release notes + marker from the SAME snapshot (payload.release_controlled_dras)
-    // DB clarity: the row keeps the approved hold / exclusion cue; the caveat is in the source summary.
-    expect(within(rows[0]).getByText('Held; Excluded from statistics')).toBeInTheDocument();
-    expect(within(rows[0]).queryByText(/Synthetic caveat/)).not.toBeInTheDocument();
-    expect(within(rows[0]).getByTestId('matrix-map-coverage-row-caveat')).toBeInTheDocument();
-    expect(within(rows[0]).getByTestId('matrix-map-coverage-release-controlled-marker')).toBeInTheDocument();
+    // Release state from the SAME snapshot (payload.release_controlled_dras). One source -> the
+    // restriction is stated once for all records; rows carry no repeated cue and no caveat text.
     const summary = within(view).getByTestId('matrix-map-coverage-source-summary');
+    expect(within(view).getByTestId('matrix-map-coverage-source-summary-notes')).toHaveTextContent(
+      'All recorded positions in this selection: On hold; Excluded from statistics.',
+    );
+    expect(within(rows[0]).queryByTestId('matrix-map-coverage-row-release-cue')).toBeNull();
+    expect(within(rows[0]).queryByText(/Synthetic caveat/)).not.toBeInTheDocument();
     expect(within(summary).getByTestId('matrix-map-source-caveat').textContent).toBe('Synthetic caveat');
   });
 
@@ -180,22 +182,109 @@ describe('N1 coverage in the right panel', () => {
     expect(within(view).queryByText(/dra-syn-2/)).not.toBeInTheDocument();
   });
 
-  it('row Caveat control is a disclosure: complete caveat in a detail row directly under that position', async () => {
+  it('row Details opens the record details region: printed fields as printed and the complete caveat', async () => {
     renderPanel();
     select(['sample-a']);
     const view = await openCoverage();
     const rows = within(view).getAllByRole('row').slice(1);
-    const button = within(rows[0]).getByTestId('matrix-map-coverage-row-caveat');
+    const button = within(rows[2]).getByTestId('matrix-map-coverage-row-details');
     expect(button).toHaveAttribute('aria-expanded', 'false');
+    const region = document.getElementById(button.getAttribute('aria-controls')!)!;
+    expect(region).not.toBeVisible();
     button.focus();
     fireEvent.click(button);
     expect(button).toHaveAttribute('aria-expanded', 'true');
+    expect(region).toBeVisible();
+    expect(document.activeElement?.id).toBe('matrix-map-coverage-record-detail-heading');
+    // Controls painted under the open details are inert in Coverage too (including the view switch).
+    expect(within(view).getByTestId('matrix-map-coverage-source-summary').hasAttribute('inert')).toBe(true);
+    expect(screen.getByTestId('matrix-map-view-switch').hasAttribute('inert')).toBe(true);
+    expect(screen.getByTestId('matrix-map-coverage-table-block').hasAttribute('inert')).toBe(true);
+    // The printed less-than text is shown exactly as printed (not reformatted as a measurement).
+    expect(within(region).getByTestId('matrix-map-coverage-record-printed').textContent).toBe('<0.050');
+    expect(region).toHaveTextContent('0.050 (as printed; detection-limit meaning not established)');
+    expect(within(region).getByTestId('matrix-map-coverage-record-caveat-text').textContent).toBe('Synthetic caveat');
+    expect(region).toHaveTextContent('Citation: not included in coverage records.');
+    fireEvent.click(within(region).getByRole('button', { name: 'Close record details' }));
+    expect(region).not.toBeVisible();
     expect(document.activeElement).toBe(button);
-    const detail = document.getElementById(button.getAttribute('aria-controls')!)!;
-    expect(rows[0].nextElementSibling).toBe(detail);
-    expect(within(detail).getByTestId('matrix-map-row-caveat-text').textContent).toBe('Synthetic caveat');
+  });
+
+  it('open record details survive a release reload: focus stays, the area shows refreshing, then the current record', async () => {
+    renderPanel();
+    select(['sample-a']);
+    const view = await openCoverage();
+    const button = within(within(view).getAllByRole('row').slice(1)[2]).getByTestId('matrix-map-coverage-row-details');
     fireEvent.click(button);
-    expect(within(view).queryByTestId('matrix-map-row-caveat-detail')).toBeNull();
+    const heading = document.getElementById('matrix-map-coverage-record-detail-heading')!;
+    expect(document.activeElement).toBe(heading);
+    let release: (v: unknown) => void = () => {};
+    coverageReply = () => new Promise((resolve) => { release = resolve; });
+    act(() => { useMatrixMapReleaseControlStore.setState({ status: 'loading' }); });
+    act(() => { useMatrixMapReleaseControlStore.setState({ status: 'ready', settledSeq: 5 }); });
+    const region = screen.getByTestId('matrix-map-coverage-record-detail');
+    await waitFor(() => expect(within(region).getByTestId('matrix-map-coverage-record-refreshing')).toBeInTheDocument());
+    expect(region).toBeVisible();
+    expect(document.activeElement).toBe(heading);
+    await act(async () => release({ data: wirePayload(), error: null }));
+    await waitFor(() => expect(within(region).getByTestId('matrix-map-coverage-record-printed').textContent).toBe('<0.050'));
+    expect(document.activeElement).toBe(heading);
+    // The region lives in the workbench body's first-child slot; closing removes inert everywhere.
+    expect(screen.getByTestId('matrix-map-coverage-record-slot').contains(region)).toBe(true);
+    fireEvent.click(within(region).getByRole('button', { name: 'Close record details' }));
+    expect(within(screen.getByTestId('matrix-map-coverage-view')).getByTestId('matrix-map-coverage-source-summary').hasAttribute('inert')).toBe(false);
+    expect(screen.getByTestId('matrix-map-view-switch').hasAttribute('inert')).toBe(false);
+    expect(screen.getByTestId('matrix-map-coverage-table-block').hasAttribute('inert')).toBe(false);
+  });
+
+  it('a binding without a catalog name never shows the internal key (cell and details)', async () => {
+    coverageReply = () => ({
+      data: wirePayload({ positions: [wirePosition({ substance_display_name: null, substance_key: 'synthetic_key' }), naPosition(), lessThanPosition()] }),
+      error: null,
+    });
+    renderPanel();
+    select(['sample-a']);
+    const view = await openCoverage();
+    const row = within(view).getAllByRole('row').slice(1)[0];
+    expect(within(row).getByText('Catalog name not provided')).toBeInTheDocument();
+    expect(view.textContent).not.toContain('synthetic_key');
+    fireEvent.click(within(row).getByTestId('matrix-map-coverage-row-details'));
+    const region = screen.getByTestId('matrix-map-coverage-record-detail');
+    expect(region).toHaveTextContent('Catalog name not provided');
+    expect(region.textContent).not.toContain('synthetic_key');
+  });
+
+  it('a received blank title reaches the Coverage summary as a received blank', async () => {
+    coverageReply = () => ({
+      data: wirePayload({ positions: [wirePosition({ source_dra_title: '' }), naPosition({ source_dra_title: '' }), lessThanPosition({ source_dra_title: '' })] }),
+      error: null,
+    });
+    renderPanel();
+    select(['sample-a']);
+    const view = await openCoverage();
+    const summary = within(view).getByTestId('matrix-map-coverage-source-summary');
+    expect(within(summary).getByTestId('matrix-map-source-name')).toHaveTextContent(/^Source 1$/);
+    expect(within(summary).getByTestId('matrix-map-source-original-title')).toHaveTextContent('Blank (an empty title was received)');
+    expect(summary).toHaveTextContent('the title received is blank');
+  });
+
+  it('a coverage refresh that drops the open record, then a later refresh that restores it, never reopens it', async () => {
+    renderPanel();
+    select(['sample-a']);
+    const view = await openCoverage();
+    fireEvent.click(within(within(view).getAllByRole('row').slice(1)[2]).getByTestId('matrix-map-coverage-row-details'));
+    const region = screen.getByTestId('matrix-map-coverage-record-detail');
+    expect(region).toBeVisible();
+    coverageReply = () => ({ data: wirePayload({ positions: [wirePosition(), naPosition()], filtered_total: 2 }), error: null });
+    act(() => { useMatrixMapReleaseControlStore.setState({ status: 'loading' }); });
+    act(() => { useMatrixMapReleaseControlStore.setState({ status: 'ready', settledSeq: 7 }); });
+    await waitFor(() => expect(within(screen.getByTestId('matrix-map-coverage-view')).getAllByRole('row').slice(1)).toHaveLength(2));
+    expect(region).not.toBeVisible();
+    coverageReply = () => ({ data: wirePayload(), error: null });
+    act(() => { useMatrixMapReleaseControlStore.setState({ status: 'loading' }); });
+    act(() => { useMatrixMapReleaseControlStore.setState({ status: 'ready', settledSeq: 8 }); });
+    await waitFor(() => expect(within(screen.getByTestId('matrix-map-coverage-view')).getAllByRole('row').slice(1)).toHaveLength(3));
+    expect(region).not.toBeVisible();
   });
 
   it('single DRA: no per-DRA list', async () => {

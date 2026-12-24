@@ -1,5 +1,5 @@
-// S8 admin staging: release-controlled DRAs (S3 statistics exclusion + Release notes column),
-// "No location" coordinate tier, and silent degradation when the new RPCs are missing.
+// S8 admin staging: release-controlled DRAs (S3 statistics exclusion + compact row release cues),
+// "No location" for a confirmed unlocated sample, and silent degradation when the new RPCs are missing.
 // Synthetic fixtures only. Plain ASCII only.
 
 import React from 'react';
@@ -13,6 +13,7 @@ import { useMatrixMapReleaseControlStore } from '@/stores/matrix-map/releaseCont
 import { MatrixMapRightPanel } from '../MatrixMapRightPanel';
 import { MatrixMapStatsShell } from '../MatrixMapStatsShell';
 import { useS8ReleaseData } from '../useS8ReleaseData';
+import { buildSampleLocationLookup, EMPTY_LOCATION_ACCUMULATOR, type SampleLocationLookup } from '../sampleLocation';
 
 const rpcMock = vi.fn();
 
@@ -26,6 +27,8 @@ vi.mock('@/contexts/AuthContext', () => ({
 vi.mock('@/lib/admin-utils', () => ({
   checkCurrentUserAdminStatus: vi.fn(() => new Promise<boolean>(() => {})),
 }));
+
+const EMPTY_LOCATION_ACCUMULATOR_FOR_TEST = { ...EMPTY_LOCATION_ACCUMULATOR, snapshot: 'test' };
 
 const EXCLUDED_REASON =
   'Excluded from statistics: release statistics mode S3 (not authorized for statistics).';
@@ -90,24 +93,25 @@ function resetStores() {
   mockUserId = 'user-a';
 }
 
-function renderRight() {
+function renderRight(locationLookup: SampleLocationLookup | null = null) {
   return render(
     <MatrixMapRightPanel
       initialMapData={MAP_DATA}
       substanceKey="copper"
       isFocused={false}
       onToggleFocus={vi.fn()}
+      locationLookup={locationLookup}
     />,
   );
 }
 
-describe('S8 table: Release notes column and No location tier', () => {
+describe('S8 table: compact release cues and No location', () => {
   beforeEach(() => {
     rpcMock.mockReset();
     resetStores();
   });
 
-  it('adds a final "Release notes" column and flags release-controlled rows', async () => {
+  it('has no Release notes column; in a mixed selection only the release-controlled row carries a cue', async () => {
     useMatrixMapReleaseControlStore.getState().setReleaseControl({});
     // Rows are classified by the release map returned WITH them (one snapshot), not the store's map.
     rpcMock.mockImplementation(async (fn: string) =>
@@ -126,26 +130,37 @@ describe('S8 table: Release notes column and No location tier', () => {
     renderRight();
     const table = await screen.findByRole('table');
     const headers = within(table).getAllByRole('columnheader').map((h) => h.textContent);
-    expect(headers[headers.length - 1]).toBe('Release notes');
-    // DB clarity: one medium across the filtered rows -> no Medium column (stated once in the summary).
-    expect(headers).toHaveLength(10);
-    expect(headers).not.toContain('Medium');
-    // The row keeps the approved hold / exclusion wording; the caveat text moves to the source
-    // summary (once per source), one keyboard action away from the row.
-    expect(within(table).getByText('Held; Excluded from statistics')).toBeInTheDocument();
+    // One medium across the filtered rows -> no Medium column; two sources -> a Source column.
+    expect(headers).toEqual(['Sample', 'Date', 'Substance', 'Result', 'Unit', 'Coordinates', 'Source', 'Details']);
+    // The row keeps the approved hold / exclusion wording; the caveat text is in the source
+    // summary and the row's details (once per source), never in the table.
+    const cues = within(table).getAllByTestId('matrix-map-row-release-cue');
+    expect(cues.map((n) => n.textContent)).toEqual(['On hold; Excluded from statistics']);
+    expect(cues[0].closest('tr')).toHaveTextContent('NL-1');
     expect(within(table).queryByText(/Synthetic caveat/)).not.toBeInTheDocument();
-    expect(within(table).getAllByTestId('matrix-map-row-caveat')).toHaveLength(1);
-    expect(within(table).getAllByTestId('matrix-map-release-controlled-marker')).toHaveLength(1);
+    expect(within(table).getAllByTestId('matrix-map-row-details')).toHaveLength(ROWS.length);
     const summary = screen.getByTestId('matrix-map-measurement-source-summary');
     expect(within(summary).getAllByTestId('matrix-map-source-caveat').map((n) => n.textContent)).toContain('Synthetic caveat');
   });
 
-  it('shows "No location" (not "Manual") for a null coordinate tier', async () => {
+  it('shows "No location" (not "Manual") only for a confirmed unlocated sample', async () => {
     rpcMock.mockResolvedValue({ data: ROWS, error: null });
-    renderRight();
+    const confirmed = buildSampleLocationLookup(EMPTY_LOCATION_ACCUMULATOR_FOR_TEST, 'test', {
+      ids: ['sample-nl'],
+      confirmedForSnapshot: 'test',
+    });
+    renderRight(confirmed);
     const table = await screen.findByRole('table');
     expect(within(table).getByText('No location')).toBeInTheDocument();
-    expect(within(table).queryByText('Manual')).not.toBeInTheDocument();
+    expect(within(table).queryByText(/Manual/)).not.toBeInTheDocument();
+  });
+
+  it('a null tier that is not confirmed unlocated reads Location unavailable, never No location', async () => {
+    rpcMock.mockResolvedValue({ data: ROWS, error: null });
+    renderRight(buildSampleLocationLookup(EMPTY_LOCATION_ACCUMULATOR_FOR_TEST, 'test', null));
+    const table = await screen.findByRole('table');
+    expect(within(table).queryByText('No location')).not.toBeInTheDocument();
+    expect(within(table).getAllByText('Location unavailable')).toHaveLength(ROWS.length);
   });
 
   it('baseline (both RPCs missing): Release notes cells are empty and no marker appears', async () => {
@@ -158,10 +173,10 @@ describe('S8 table: Release notes column and No location tier', () => {
     );
     renderRight();
     const table = await screen.findByRole('table');
-    expect(within(table).queryAllByTestId('matrix-map-release-controlled-marker')).toHaveLength(0);
-    expect(within(table).queryAllByTestId('matrix-map-release-unknown')).toHaveLength(0);
+    expect(within(table).queryAllByTestId('matrix-map-row-release-cue')).toHaveLength(0);
     const firstRowCells = within(table).getAllByRole('row')[1].querySelectorAll('td');
-    expect(firstRowCells[firstRowCells.length - 1].textContent).toBe('');
+    // Only the row's Details button: no release wording in a deployment without release control.
+    expect(firstRowCells[firstRowCells.length - 1].textContent).toBe('Details');
   });
 
   it('store says missing but the combined RPC answers: rows use its release map, never baseline (luna M8 P2-2)', async () => {
@@ -181,7 +196,7 @@ describe('S8 table: Release notes column and No location tier', () => {
     );
     renderRight();
     const table = await screen.findByRole('table');
-    expect(within(table).getAllByTestId('matrix-map-release-controlled-marker')).toHaveLength(1);
+    expect(within(table).getAllByTestId('matrix-map-row-release-cue')).toHaveLength(1);
     expect(useMatrixMapMeasurementStore.getState().rowsRelease.status).toBe('ok');
   });
 
@@ -204,7 +219,7 @@ describe('S8 table: Release notes column and No location tier', () => {
     // Wait for the fetch flow to settle on the LIVE table (a node captured earlier can be replaced
     // by a later render and would then never update: the cause of a load-dependent flake).
     await waitFor(() => {
-      expect(within(screen.getByRole('table')).getAllByTestId('matrix-map-release-controlled-marker')).toHaveLength(1);
+      expect(within(screen.getByRole('table')).getAllByTestId('matrix-map-row-release-cue')).toHaveLength(1);
     });
     // A newer snapshot starts a release reload: the old labels are no longer trusted.
     act(() => {
@@ -212,10 +227,9 @@ describe('S8 table: Release notes column and No location tier', () => {
     });
     await waitFor(() => {
       const table = screen.getByRole('table');
-      expect(within(table).queryAllByTestId('matrix-map-release-controlled-marker')).toHaveLength(0);
-      const unknown = within(table).getAllByTestId('matrix-map-release-unknown');
-      expect(unknown).toHaveLength(ROWS.length);
-      expect(unknown[0].textContent).toBe('Checking release state');
+      // The old hold / exclusion label is no longer trusted: every row says it is being checked.
+      const cues = within(table).getAllByTestId('matrix-map-row-release-cue').map((n) => n.textContent);
+      expect(cues).toEqual(ROWS.map(() => 'Checking release state'));
     });
   });
 
@@ -244,7 +258,7 @@ describe('S8 table: Release notes column and No location tier', () => {
     );
     renderRight();
     const table = await screen.findByRole('table');
-    const unknown = within(table).getAllByTestId('matrix-map-release-unknown');
+    const unknown = within(table).getAllByTestId('matrix-map-row-release-cue');
     expect(unknown).toHaveLength(ROWS.length);
     expect(unknown[0].textContent).toBe('Release state unknown');
   });
@@ -253,7 +267,7 @@ describe('S8 table: Release notes column and No location tier', () => {
     rpcMock.mockResolvedValue({ data: ROWS, error: null });
     renderRight();
     const table = await screen.findByRole('table');
-    const unknown = within(table).getAllByTestId('matrix-map-release-unknown');
+    const unknown = within(table).getAllByTestId('matrix-map-row-release-cue');
     expect(unknown).toHaveLength(ROWS.length);
     expect(unknown[0].textContent).toBe('Checking release state');
   });
@@ -287,7 +301,7 @@ describe('S8: rows are refetched after a release reload drops a DRA (Leg 1a M5 P
     });
     renderRight();
     await waitFor(() =>
-      expect(within(screen.getByRole('table')).getAllByTestId('matrix-map-release-controlled-marker')).toHaveLength(1),
+      expect(within(screen.getByRole('table')).getAllByTestId('matrix-map-row-release-cue')).toHaveLength(1),
     );
     const measurementCalls = () =>
       rpcMock.mock.calls.filter((c) => c[0] === 'fetch_measurements_with_release_state').length;
@@ -301,7 +315,7 @@ describe('S8: rows are refetched after a release reload drops a DRA (Leg 1a M5 P
     await waitFor(() => expect(measurementCalls()).toBe(before + 1));
     const table = await screen.findByRole('table');
     await waitFor(() => expect(within(table).queryByText('NL-1')).not.toBeInTheDocument());
-    expect(within(table).queryAllByTestId('matrix-map-release-unknown')).toHaveLength(0);
+    expect(within(table).queryAllByTestId('matrix-map-row-release-cue')).toHaveLength(0);
   });
 
   it('rows whose release classification is pending keep statistics withheld', () => {
@@ -344,8 +358,8 @@ describe('S8: rows are classified by the release map read with them (Leg 1a M6 P
       </>,
     );
     const table = await screen.findByRole('table');
-    expect(within(table).getAllByTestId('matrix-map-release-controlled-marker')).toHaveLength(1);
-    expect(within(table).getByText('Held; Excluded from statistics')).toBeInTheDocument();
+    expect(within(table).getAllByTestId('matrix-map-row-release-cue')).toHaveLength(1);
+    expect(within(table).getByText('On hold; Excluded from statistics')).toBeInTheDocument();
     await waitFor(() => expect(screen.getByTestId('matrix-map-stats-s3-exclusion')).toBeInTheDocument());
   });
 
@@ -655,7 +669,7 @@ describe('F2/F3 UI: release state unknown, whitespace caveat badge', () => {
     );
     renderRight();
     const table = await screen.findByRole('table');
-    expect(within(table).getAllByTestId('matrix-map-release-controlled-marker')).toHaveLength(3);
+    expect(within(table).getAllByTestId('matrix-map-row-release-cue')).toHaveLength(3);
   });
 });
 

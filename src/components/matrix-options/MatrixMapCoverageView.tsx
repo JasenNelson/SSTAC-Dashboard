@@ -7,7 +7,8 @@
 //
 // Plain ASCII only (code point <= 127).
 
-import { Fragment, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { cn } from '@/utils/cn';
 import {
   COVERAGE_PAGE_SIZE,
@@ -23,26 +24,48 @@ import { buildReleaseControlMap, MAX_EXPORT_SELECTED_SAMPLE_IDS, type RowsReleas
 import { useMatrixMapCoverageStore } from '@/stores/matrix-map/coverageStore';
 import {
   MatrixMapSourceSummary,
+  ReleaseBadges,
+  RowCue,
+  SourceDetailsBody,
   SourceOrdinalBadge,
-  RowCaveatDetail,
-  hasCaveat,
-  rowCaveatDetailId,
-  rowReleaseCue,
+  releaseVocabularyApplies,
+  rowCueText,
+  sharedRowCue,
+  sourceDescriptor,
   sourceKeyOf,
   sourceLabel,
+  sourceReleaseOf,
   type SourceSummaryItem,
 } from './MatrixMapSourceSummary';
+import { resolveSampleLocation, type SampleLocationLookup, type SampleLocationState } from './sampleLocation';
+import {
+  DetailSection,
+  FieldList,
+  LocationDetail,
+  RecordDetailRegion,
+  isPassiveRowClick,
+  recordButtonId,
+  recordRegionId,
+  uniqueRowKeys,
+  useRecordDisclosure,
+} from './MatrixMapRecordDetail';
+import { useMatrixMapSelectionStore } from '@/stores/matrix-map/selectionStore';
 
-const COVERAGE_HEADERS = [
-  'Sample',
-  'Date',
-  'Analyte (as printed)',
-  'Catalog substance',
-  'Status',
-  'Printed / stored',
-  'Source DRA',
-  'Release notes',
-] as const;
+/** Coverage headers; Source only when more than one source is in the response. */
+export function coverageHeaders(showSource: boolean): string[] {
+  return [
+    'Sample',
+    'Date',
+    'Analyte (as printed)',
+    'Catalog substance',
+    'Status',
+    'Printed / stored',
+    ...(showSource ? ['Source'] : []),
+    'Details',
+  ];
+}
+
+const COVERAGE_TABLE_REGION_ID = 'matrix-map-coverage-table-region';
 
 const KIND_CHIPS: ReadonlyArray<{ label: string; kind: PositionKind | null }> = [
   { label: 'All', kind: null },
@@ -82,21 +105,32 @@ export const COVERAGE_SOURCE_SCOPE_TEXT =
  * only for sources that appear on the current page, and that is labelled, never inferred.
  */
 export function coverageSourceItems(
-  countsByDra: ReadonlyArray<{ source_dra_id: string }>,
+  countsByDra: ReadonlyArray<{ source_dra_id: string } & Partial<CoverageKindCounts>>,
   pageRows: ReadonlyArray<{ source_dra_id: string | null; source_dra_title: string | null }>,
 ): SourceSummaryItem[] {
-  const titles = new Map<string, string>();
+  // Every distinct title per source id on this page (never one picked silently; see buildSourceIndex).
+  const titles = new Map<string, (string | null)[]>();
   const onPage = new Set<string>();
   for (const row of pageRows) {
     const key = sourceKeyOf(row.source_dra_id);
     onPage.add(key);
-    if (row.source_dra_title && !titles.has(key)) titles.set(key, row.source_dra_title);
+    const received = typeof row.source_dra_title === 'string' ? row.source_dra_title : null;
+    const list = titles.get(key) ?? [];
+    if (!list.includes(received)) list.push(received);
+    titles.set(key, list);
   }
   const items = new Map<string, SourceSummaryItem>();
+  const records = new Map<string, number>();
+  for (const dra of countsByDra) {
+    if (typeof dra.measured === 'number') {
+      records.set(sourceKeyOf(dra.source_dra_id), coverageTotal(dra as CoverageKindCounts));
+    }
+  }
   const add = (draId: string | null) => {
     const key = sourceKeyOf(draId);
     if (items.has(key)) return;
-    const title = titles.get(key) ?? null;
+    const pageTitles = titles.get(key) ?? [];
+    const title = pageTitles.find((t): t is string => t !== null && t.trim() !== '') ?? null;
     items.set(key, {
       key,
       ordinal: items.size + 1,
@@ -104,6 +138,10 @@ export function coverageSourceItems(
       title,
       citation: null,
       rowCount: 0,
+      sampleCount: null,
+      medium: null,
+      titles: pageTitles,
+      recordCount: records.get(key),
       // "Not shown on this page" only when the source truly has no record on this page; a source
       // that is on the page without a title is simply untitled.
       titleNote: draId !== null && title === null && !onPage.has(key) ? COVERAGE_TITLE_NOT_ON_PAGE : undefined,
@@ -147,9 +185,43 @@ interface Props {
   expectedKey: string | null;
   sampleIds: string[];
   isAdmin: boolean;
+  /** See MatrixMapRightPanel: locations for the current snapshot, or null (fail closed). */
+  locationLookup?: SampleLocationLookup | null;
+  /** Told whether a record details area is open (the panel makes the controls it covers inert). */
+  onRecordOpenChange?: (open: boolean) => void;
+  /**
+   * The panel's slot that is the FIRST child of the workbench body (display: contents). The details
+   * region is rendered there, so its sticky anchor is constrained by the scrolling body itself, not by
+   * this view's own box. Without a slot (standalone use) it renders inline.
+   */
+  detailSlot?: HTMLElement | null;
 }
 
-export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props) {
+/**
+ * Catalog substance label: the catalog display name only. A binding without a display name says so;
+ * the internal catalog key is never shown.
+ */
+export function coverageCatalogLabel(row: Pick<SourcePositionRow, 'substance_display_name' | 'substance_key'>): string {
+  if (row.substance_display_name) return row.substance_display_name;
+  return row.substance_key ? 'Catalog name not provided' : COVERAGE_NO_BINDING_TEXT;
+}
+
+/** Display label for a position's sample: never blank and never the internal id. */
+export function coverageSampleLabel(row: Pick<SourcePositionRow, 'sample_station_id'>): string {
+  return row.sample_station_id.trim() === '' ? 'Sample not named' : row.sample_station_id;
+}
+
+/** Location of a recorded position's sample; Coverage reports only located / unlocated. */
+export function coverageLocationOf(
+  lookup: SampleLocationLookup | null,
+  row: Pick<SourcePositionRow, 'sample_id' | 'coordinate_state'>,
+): SampleLocationState {
+  if (row.coordinate_state === 'located') return resolveSampleLocation(lookup, row.sample_id, 'located');
+  if (row.coordinate_state === 'unlocated') return resolveSampleLocation(lookup, row.sample_id, null);
+  return { state: 'unavailable', reason: 'The location state received for this record is not recognised.' };
+}
+
+export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin, locationLookup = null, onRecordOpenChange, detailSlot = null }: Props) {
   const status = useMatrixMapCoverageStore((s) => s.status);
   const heldKey = useMatrixMapCoverageStore((s) => s.key);
   const payload = useMatrixMapCoverageStore((s) => s.payload);
@@ -163,15 +235,7 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
   const retry = useMatrixMapCoverageStore((s) => s.retry);
   const [isExporting, setIsExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
-  // Positions whose caveat disclosure is open (by source occurrence id); see the Measurements table.
-  const [openCaveatRows, setOpenCaveatRows] = useState<ReadonlySet<string>>(() => new Set());
-  const toggleCaveatRow = (rowKey: string) =>
-    setOpenCaveatRows((prev) => {
-      const next = new Set(prev);
-      if (next.has(rowKey)) next.delete(rowKey);
-      else next.add(rowKey);
-      return next;
-    });
+  const requestPanToSample = useMatrixMapSelectionStore((s) => s.requestPanToSample);
 
   const releaseByDra = useMemo(
     () => buildReleaseControlMap(payload?.release_controlled_dras ?? []),
@@ -182,15 +246,80 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
     () => (payload ? coverageSourceItems(payload.counts_by_dra, payload.positions) : []),
     [payload],
   );
-
-  if (status === 'overcap') return <StateBox testId="matrix-map-coverage-overcap" tone="amber">{COVERAGE_OVERCAP_TEXT}</StateBox>;
-  // Only an answer for the CURRENT key is shown; anything else is a pending state.
   const fresh = expectedKey !== null && heldKey === expectedKey;
+  const showable = fresh && status === 'ok' && payload !== null;
+  const reloading = status === 'loading' || status === 'idle' || (!fresh && status !== 'overcap');
+  const positionKeys = useMemo(
+    () => (payload ? uniqueRowKeys(payload.positions, (row) => row.source_occurrence_id) : []),
+    [payload],
+  );
+  // While coverage reloads the open record is kept (shown as refreshing, never with old values).
+  const availableKeys = useMemo<ReadonlySet<string> | 'loading'>(
+    () => (reloading ? 'loading' : new Set(showable ? positionKeys : [])),
+    [positionKeys, reloading, showable],
+  );
+  // Uniform statement over every source in the whole response (counts_by_dra is unfiltered) and any
+  // source on the current page, so an inconsistent payload can never hide a restricted source.
+  const sharedCue = useMemo(() => {
+    if (!payload) return '';
+    const ids = new Set<string | null>(payload.counts_by_dra.map((dra) => dra.source_dra_id));
+    for (const row of payload.positions) ids.add(row.source_dra_id);
+    return sharedRowCue(Array.from(ids), coverageRelease);
+  }, [coverageRelease, payload]);
+  const disclosure = useRecordDisclosure(
+    'coverage',
+    // Selection, filters and page only: a release reload (which changes expectedKey) is a refresh of
+    // the same record, never a context change.
+    `${sampleIds.join('|')}::${kinds.join(',')}::${columns.join(',')}::${page}`,
+    availableKeys,
+    COVERAGE_TABLE_REGION_ID,
+  );
+  const recordOpen = disclosure.openKey !== null;
+  useEffect(() => {
+    onRecordOpenChange?.(recordOpen);
+  }, [onRecordOpenChange, recordOpen]);
+  useEffect(() => () => onRecordOpenChange?.(false), [onRecordOpenChange]);
+  const sourceByKey = new Map(sourceItems.map((item) => [item.key, item]));
+  const openIndex = !showable || disclosure.openKey === null ? -1 : positionKeys.indexOf(disclosure.openKey);
+  const openRow = openIndex >= 0 && payload ? payload.positions[openIndex] : null;
+  const region = (
+    <RecordDetailRegion
+      scope="coverage"
+      open={disclosure.openKey !== null}
+      title={openRow ? `${openRow.printed_analyte} at ${coverageSampleLabel(openRow)}, ${coverageDate(openRow)}` : 'Refreshing this record'}
+      onClose={disclosure.close}
+    >
+      {disclosure.openKey !== null && !openRow && (
+        <p data-testid="matrix-map-coverage-record-refreshing">Loading the current values for this record.</p>
+      )}
+      {openRow && (
+        <CoverageRecordBody
+          row={openRow}
+          source={sourceByKey.get(sourceKeyOf(openRow.source_dra_id)) ?? null}
+          release={coverageRelease}
+          location={coverageLocationOf(locationLookup, openRow)}
+          onShowOnMap={() => requestPanToSample(openRow.sample_id)}
+        />
+      )}
+    </RecordDetailRegion>
+  );
+  // Every state keeps the (possibly hidden) details region mounted, so aria-controls stays valid and
+  // a reload never unmounts an open record's focus target.
+  const placedRegion = detailSlot ? createPortal(region, detailSlot) : region;
+  const shell = (content: React.ReactNode) => (
+    <div className="flex flex-1 min-h-0 flex-col gap-3">
+      {placedRegion}
+      {content}
+    </div>
+  );
+
+  if (status === 'overcap') return shell(<StateBox testId="matrix-map-coverage-overcap" tone="amber">{COVERAGE_OVERCAP_TEXT}</StateBox>);
+  // Only an answer for the CURRENT key is shown; anything else is a pending state.
   if (!fresh || status === 'idle' || status === 'loading') {
-    return <StateBox testId="matrix-map-coverage-loading">Loading coverage records...</StateBox>;
+    return shell(<StateBox testId="matrix-map-coverage-loading">Loading coverage records...</StateBox>);
   }
   if (status === 'unavailable' || status === 'absent' || !payload) {
-    return (
+    return shell(
       <StateBox testId="matrix-map-coverage-unavailable" tone="amber">
         <p>{COVERAGE_UNAVAILABLE_TEXT}</p>
         {status === 'unavailable' && (
@@ -202,7 +331,7 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
             Retry
           </button>
         )}
-      </StateBox>
+      </StateBox>,
     );
   }
 
@@ -211,12 +340,19 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
   const filtersActive = kinds.length > 0 || columns.length > 0;
   const pageCount = Math.max(1, Math.ceil(payload.filtered_total / COVERAGE_PAGE_SIZE));
   const currentPage = Math.min(page, pageCount - 1);
-  const sourceByKey = new Map(sourceItems.map((item) => [item.key, item]));
   const exportCapped = sampleIds.length > MAX_EXPORT_SELECTED_SAMPLE_IDS;
+  const showSource = sourceItems.length > 1;
+  const headers = coverageHeaders(showSource);
+  const notes: string[] = [];
+  if (sharedCue === null) notes.push('Release restrictions differ between sources; each affected record is marked in its Details column.');
+  else if (sharedCue !== '') notes.push(`All recorded positions in this selection: ${sharedCue}.`);
+  notes.push('Printed text and units are shown exactly as printed; no detection-limit meaning is assigned to a printed less-than value.');
 
   return (
     <div data-testid="matrix-map-coverage-view" className="flex flex-1 min-h-0 flex-col gap-3">
-      <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-900/30">
+      {/* Record details (portalled to the workbench body's first-child slot when available). */}
+      {placedRegion}
+      <div inert={recordOpen || undefined} className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-900/30">
         <div>
           <p className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">Status</p>
           <div className="flex flex-wrap gap-1">
@@ -289,7 +425,7 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
       </div>
 
       {unfilteredTotal > 0 && (
-        <div data-testid="matrix-map-coverage-summary" className="space-y-1 text-xs text-slate-600 dark:text-slate-300">
+        <div data-testid="matrix-map-coverage-summary" inert={recordOpen || undefined} className="space-y-1 text-xs text-slate-600 dark:text-slate-300">
           <p>{coverageSummaryText(unfiltered)}</p>
           {payload.counts_by_dra.length > 1 && (
             <ul data-testid="matrix-map-coverage-per-dra" className="list-disc pl-4">
@@ -311,11 +447,13 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
           scopeText={COVERAGE_SOURCE_SCOPE_TEXT}
           items={sourceItems}
           release={coverageRelease}
+          notes={notes}
+          inert={recordOpen}
         />
       )}
 
       {isAdmin && (
-        <div className="space-y-2">
+        <div className="space-y-2" inert={recordOpen || undefined}>
           <button
             type="button"
             onClick={() => void exportCoverageRows({ sampleIds, kinds, columns, setIsExporting, setExportError })}
@@ -346,91 +484,89 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
       ) : payload.filtered_total === 0 ? (
         <StateBox testId="matrix-map-coverage-empty-filtered">No recorded source positions match the current coverage filters.</StateBox>
       ) : (
-        <>
+        // Inert while a record's details are open (see the Measurements table).
+        <div className="contents" inert={recordOpen || undefined} data-testid="matrix-map-coverage-table-block">
           <div
+            id={COVERAGE_TABLE_REGION_ID}
             data-testid="matrix-map-coverage-table-scroll"
-            className="min-h-[200px] flex-1 overflow-auto rounded-lg border border-slate-200 dark:border-slate-700"
+            role="region"
+            aria-label="Coverage records"
+            tabIndex={0}
+            className="min-h-[200px] flex-1 overflow-auto rounded-lg border border-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:border-slate-700"
           >
-            <table className="min-w-[860px] text-left text-xs">
+            <table className="min-w-[760px] w-full text-left text-xs">
               <thead className="text-slate-600 dark:text-slate-300">
                 <tr>
-                  {COVERAGE_HEADERS.map((header) => (
-                    <th key={header} className="sticky top-0 z-10 bg-slate-100 px-2 py-2 font-semibold dark:bg-slate-900">
+                  {headers.map((header) => (
+                    <th key={header} scope="col" className="sticky top-0 z-10 bg-slate-100 px-2 py-2 font-semibold dark:bg-slate-900">
                       {header}
                     </th>
                   ))}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {payload.positions.map((row) => {
-                  const rowDra = row.source_dra_id !== null ? releaseByDra[row.source_dra_id] : undefined;
-                  const isReleaseControlled = rowDra !== undefined;
+                {payload.positions.map((row, i) => {
+                  const key = positionKeys[i];
+                  const open = disclosure.openKey === key;
                   const source = sourceByKey.get(sourceKeyOf(row.source_dra_id));
-                  const sourceName = source ? sourceLabel(source) : (row.source_dra_title ?? '');
+                  const sourceName = source ? sourceLabel(source) : '';
+                  const cue = rowCueText(row.source_dra_id, coverageRelease);
+                  const position = currentPage * COVERAGE_PAGE_SIZE + i + 1;
                   return (
-                    <Fragment key={row.source_occurrence_id}>
-                    <tr className="bg-white dark:bg-slate-950">
-                      <td className="px-2 py-2 font-semibold text-slate-800 dark:text-slate-100">{row.sample_station_id}</td>
+                    <tr
+                      key={key}
+                      data-testid="matrix-map-coverage-row"
+                      aria-selected={open || undefined}
+                      className={cn(
+                        'cursor-pointer bg-white align-top hover:bg-blue-50 dark:bg-slate-950 dark:hover:bg-blue-950/40',
+                        open && 'bg-blue-50 dark:bg-blue-950/40',
+                      )}
+                      onClick={(event) => {
+                        if (isPassiveRowClick(event)) return;
+                        disclosure.toggle(key);
+                      }}
+                    >
+                      <td className="px-2 py-2 font-semibold text-slate-800 dark:text-slate-100">{coverageSampleLabel(row)}</td>
+                      <td className="px-2 py-2 text-slate-600 dark:text-slate-300">{coverageDate(row)}</td>
+                      <td className="px-2 py-2 text-slate-600 dark:text-slate-300">{row.printed_analyte}</td>
                       <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
-                        {row.date_precision === 'undated' || row.event_date === null ? 'undated' : row.event_date}
-                      </td>
-                      <td className="px-2 py-2 text-slate-600 dark:text-slate-300" title={row.source_table_label}>
-                        {row.printed_analyte}
-                      </td>
-                      <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
-                        {row.substance_display_name || row.substance_key || COVERAGE_NO_BINDING_TEXT}
+                        {coverageCatalogLabel(row)}
                       </td>
                       <td className="px-2 py-2 text-slate-600 dark:text-slate-300">{COVERAGE_STATUS_LABEL[row.position_kind]}</td>
                       <td className="px-2 py-2 text-slate-600 dark:text-slate-300">{printedStoredText(row)}</td>
-                      <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
-                        <span className="inline-flex max-w-[14rem] items-start gap-1">
-                          {source && <SourceOrdinalBadge ordinal={source.ordinal} label={sourceName} />}
-                          <span className="truncate" title={sourceName} aria-hidden={source ? true : undefined}>
-                            {sourceName}
+                      {showSource && (
+                        <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
+                          <span className="inline-flex max-w-[12rem] items-start gap-1">
+                            {source && <SourceOrdinalBadge ordinal={source.ordinal} label={sourceName} />}
+                            <span className="truncate" aria-hidden={source ? true : undefined}>
+                              {sourceName}
+                            </span>
                           </span>
-                        </span>
-                        {isReleaseControlled && (
-                          <span
-                            data-testid="matrix-map-coverage-release-controlled-marker"
-                            className="ml-1 rounded bg-amber-100 px-1 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-800 dark:bg-amber-900/40 dark:text-amber-200"
+                        </td>
+                      )}
+                      <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
+                        <span className="inline-flex flex-wrap items-center gap-1">
+                          {/* Persistent row attribution (see the Measurements table). */}
+                          {!showSource && source && <SourceOrdinalBadge ordinal={source.ordinal} />}
+                          <button
+                            type="button"
+                            id={recordButtonId('coverage', key)}
+                            data-testid="matrix-map-coverage-row-details"
+                            aria-label={`Details for record ${position}: ${row.printed_analyte}, ${coverageSampleLabel(row)}, ${coverageDate(row)}`}
+                            aria-expanded={open}
+                            aria-controls={recordRegionId('coverage')}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              disclosure.toggle(key);
+                            }}
+                            className="rounded border border-blue-300 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 hover:bg-blue-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:border-blue-700 dark:text-blue-200"
                           >
-                            Release-controlled
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
-                        {rowDra && (
-                          <span className="inline-flex flex-wrap items-center gap-1">
-                            {rowReleaseCue(rowDra) !== '' && <span>{rowReleaseCue(rowDra)}</span>}
-                            {hasCaveat(rowDra) && source && (
-                              <button
-                                type="button"
-                                data-testid="matrix-map-coverage-row-caveat"
-                                aria-label={`Full caveat for source ${source.ordinal}`}
-                                aria-expanded={openCaveatRows.has(row.source_occurrence_id)}
-                                aria-controls={
-                                  openCaveatRows.has(row.source_occurrence_id)
-                                    ? rowCaveatDetailId('coverage', row.source_occurrence_id)
-                                    : undefined
-                                }
-                                onClick={() => toggleCaveatRow(row.source_occurrence_id)}
-                                className="rounded border border-amber-300 px-1 text-[10px] font-semibold text-amber-800 hover:bg-amber-50 dark:border-amber-700 dark:text-amber-200"
-                              >
-                                Caveat
-                              </button>
-                            )}
-                          </span>
-                        )}
+                            Details
+                          </button>
+                          {sharedCue === null && <RowCue text={cue} testId="matrix-map-coverage-row-release-cue" />}
+                        </span>
                       </td>
                     </tr>
-                    {rowDra && hasCaveat(rowDra) && source && openCaveatRows.has(row.source_occurrence_id) && (
-                      <tr id={rowCaveatDetailId('coverage', row.source_occurrence_id)} className="bg-amber-50/60 dark:bg-amber-950/20">
-                        <td colSpan={COVERAGE_HEADERS.length} className="px-3 py-2">
-                          <RowCaveatDetail item={source} scope="coverage" release={coverageRelease} />
-                        </td>
-                      </tr>
-                    )}
-                    </Fragment>
                   );
                 })}
               </tbody>
@@ -457,16 +593,99 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
               Next
             </button>
           </div>
-        </>
+        </div>
       )}
     </div>
   );
 }
 
+function coverageDate(row: Pick<SourcePositionRow, 'date_precision' | 'event_date'>): string {
+  return row.date_precision === 'undated' || row.event_date === null ? 'undated' : row.event_date;
+}
+
+function asPrinted(value: string | null): string {
+  if (value === null) return 'Not provided';
+  return value === '' ? 'Blank' : value;
+}
+
+/**
+ * Record details for one recorded source position. Printed fields are shown exactly as received;
+ * nothing here passes through the measurement result formatter.
+ */
+function CoverageRecordBody({
+  row,
+  source,
+  release,
+  location,
+  onShowOnMap,
+}: {
+  row: SourcePositionRow;
+  source: SourceSummaryItem | null;
+  release: RowsReleaseState;
+  location: SampleLocationState;
+  onShowOnMap: () => void;
+}) {
+  const items = source ? [source] : [];
+  const showRelease = releaseVocabularyApplies(items, release);
+  const { kind, dra } = sourceReleaseOf(row.source_dra_id, release);
+  const fields: Array<{ label: string; value: string; testId?: string }> = [
+    { label: 'Status', value: COVERAGE_STATUS_LABEL[row.position_kind] },
+    { label: 'Analyte as printed', value: row.printed_analyte },
+    { label: 'Catalog substance', value: coverageCatalogLabel(row) },
+    { label: 'Printed text', value: asPrinted(row.printed_text), testId: 'matrix-map-coverage-record-printed' },
+    { label: 'Printed unit', value: asPrinted(row.printed_unit) },
+  ];
+  if (row.printed_threshold !== null) {
+    fields.push({ label: 'Printed threshold', value: `${row.printed_threshold} (as printed; detection-limit meaning not established)` });
+  }
+  if (row.position_kind === 'MEASURED') {
+    fields.push(
+      { label: 'Stored value', value: asPrinted(row.stored_measurement_value) },
+      { label: 'Stored unit', value: asPrinted(row.stored_measurement_unit) },
+      { label: 'Stored qualifier', value: asPrinted(row.stored_measurement_qualifier) },
+      { label: 'Stored censoring', value: asPrinted(row.stored_measurement_censored) },
+    );
+  }
+  fields.push(
+    { label: 'Date', value: coverageDate(row) },
+    { label: 'Source table', value: row.source_table_label },
+    { label: 'Source page', value: String(row.source_page) },
+  );
+  return (
+    <>
+      <DetailSection heading="Recorded position">
+        <FieldList fields={fields} />
+      </DetailSection>
+      <LocationDetail scope="coverage" location={location} onShowOnMap={onShowOnMap} />
+      <DetailSection heading="Source">
+        {source ? (
+          <>
+            <p className="flex flex-wrap items-center gap-1.5">
+              <SourceOrdinalBadge ordinal={source.ordinal} />
+              <span className="font-semibold">{sourceLabel(source)}</span>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">{sourceDescriptor(source, 'coverage')}</span>
+            </p>
+            {showRelease && <div className="mt-1"><ReleaseBadges kind={kind} dra={dra} /></div>}
+            <SourceDetailsBody
+              item={source}
+              scope="coverage"
+              release={release}
+              showRelease={showRelease}
+              caveatTestId="matrix-map-coverage-record-caveat-text"
+            />
+          </>
+        ) : (
+          <p>Source not recorded.</p>
+        )}
+      </DetailSection>
+    </>
+  );
+}
+
 function perDraLabel(item: SourceSummaryItem | undefined): string {
   if (!item) return 'Source';
-  if (item.title !== null) return item.title;
-  return item.titleNote ? `Source ${item.ordinal} (${item.titleNote})` : sourceLabel(item);
+  const label = sourceLabel(item);
+  return item.title === null && item.titleNote ? `${label} (${item.titleNote})` : label;
 }
 
 function StateBox({ children, testId, tone }: { children: React.ReactNode; testId: string; tone?: 'amber' }) {

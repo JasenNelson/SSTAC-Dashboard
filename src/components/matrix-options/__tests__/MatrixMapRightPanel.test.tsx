@@ -5,6 +5,11 @@ import type { MatrixMapData, MatrixSample } from '@/app/(dashboard)/matrix-map/t
 import { useMatrixMapFilterStore } from '@/stores/matrix-map/filterStore';
 import { useMatrixMapSelectionStore } from '@/stores/matrix-map/selectionStore';
 import { MatrixMapRightPanel } from '../MatrixMapRightPanel';
+import {
+  EMPTY_LOCATION_ACCUMULATOR,
+  accumulateLocations,
+  buildSampleLocationLookup,
+} from '../sampleLocation';
 
 const rpcMock = vi.fn();
 
@@ -55,6 +60,15 @@ const MAP_DATA: MatrixMapData = {
   hidden_dra_ids: [],
   data_snapshot_version: 'test',
 };
+
+/** Location lookup for MAP_DATA's snapshot (as MatrixDashboard builds it). */
+function lookupFor(data: MatrixMapData = MAP_DATA, unlocatedIds: string[] | null = null) {
+  return buildSampleLocationLookup(
+    accumulateLocations(EMPTY_LOCATION_ACCUMULATOR, data),
+    data.data_snapshot_version,
+    unlocatedIds === null ? null : { ids: unlocatedIds, confirmedForSnapshot: data.data_snapshot_version },
+  );
+}
 
 function measurementRows() {
   return [
@@ -179,21 +193,44 @@ describe('MatrixMapRightPanel', () => {
     });
   });
 
-  it('formats coordinate tier labels correctly in the data table', async () => {
+  it('shows latitude, longitude and the location quality next to them in the Coordinates column', async () => {
     rpcMock.mockResolvedValue({ data: measurementRows(), error: null });
     useMatrixMapSelectionStore.setState({
       selectedSampleIds: ['sample-a', 'sample-b'],
       selectedSampleId: null,
     });
+    const data: MatrixMapData = {
+      ...MAP_DATA,
+      visible_samples: [
+        makeSample({ id: 'sample-a', station_id: 'STA-1', geometry: { type: 'Point', coordinates: [-123.1234567, 49.7654321] } }),
+        makeSample({ id: 'sample-b', station_id: 'STA-2', coordinate_quality_tier: 'medium', geometry: { type: 'Point', coordinates: [-122.5, 48.25] } }),
+      ],
+    };
+
+    renderPanel({ locationLookup: lookupFor(data) });
+
+    await screen.findByText('Copper');
+    const scrollRegion = screen.getByTestId('matrix-map-measurement-table-scroll');
+    expect(within(scrollRegion).getByRole('columnheader', { name: 'Coordinates' })).toBeInTheDocument();
+    const cells = within(scrollRegion).getAllByTestId('matrix-map-row-location');
+    // Latitude first, from GeoJSON [longitude, latitude]; up to 5 decimals in the cell.
+    expect(cells[0]).toHaveTextContent('49.76543, -123.12346');
+    expect(cells[0]).toHaveTextContent('Surveyed');
+    expect(cells[1]).toHaveTextContent('48.25, -122.5');
+    expect(cells[1]).toHaveTextContent('Approximate site centroid');
+  });
+
+  it('without a current location lookup every row reads Location unavailable (fail closed)', async () => {
+    rpcMock.mockResolvedValue({ data: measurementRows(), error: null });
+    useMatrixMapSelectionStore.setState({ selectedSampleIds: ['sample-a', 'sample-b'], selectedSampleId: null });
 
     renderPanel();
 
     await screen.findByText('Copper');
-    fireEvent.click(screen.getByRole('button', { name: /Map & Data Filters/i }));
-
-    const scrollRegion = screen.getByTestId('matrix-map-measurement-table-scroll');
-    expect(within(scrollRegion).getByText('Surveyed')).toBeInTheDocument();
-    expect(within(scrollRegion).getByText('Centroid')).toBeInTheDocument();
+    const cells = within(screen.getByTestId('matrix-map-measurement-table-scroll')).getAllByTestId('matrix-map-row-location');
+    expect(cells.map((c) => c.getAttribute('data-location-state'))).toEqual(['unavailable', 'unavailable']);
+    expect(cells[0]).toHaveTextContent('Location unavailable');
+    expect(screen.getByTestId('matrix-map-measurement-source-summary-notes')).toHaveTextContent('Coordinates unavailable for 2 rows');
   });
 
   it('searches, selects, chips, and clears substance filters', async () => {
@@ -451,88 +488,71 @@ describe('MatrixMapRightPanel', () => {
 
   // Regression set for censoring status: row.censored is boolean | null. A two-state
   // ternary rendered a null (unknown) status as the confident word "Detected", which is
-  // an assertion the data does not support. These three tests are a set: the third is
-  // the regression guard, the first two prove the fix did not break the known cases.
-  it('renders "Censored" when censored is true', async () => {
-    rpcMock.mockResolvedValue({
-      data: [{ ...measurementRows()[0], censored: true }],
-      error: null,
-    });
-    useMatrixMapSelectionStore.setState({
-      selectedSampleIds: ['sample-a'],
-      selectedSampleId: null,
-    });
-
+  // an assertion the data does not support. The Result column now carries that status: a
+  // censored row without a consistent "<" and limit, and a null status, are never shown as a
+  // plain detected value. These tests are a set: null is the regression guard, the others prove
+  // the known cases.
+  async function resultCellFor(over: Record<string, unknown>) {
+    rpcMock.mockResolvedValue({ data: [{ ...measurementRows()[0], ...over }], error: null });
+    useMatrixMapSelectionStore.setState({ selectedSampleIds: ['sample-a'], selectedSampleId: null });
     renderPanel();
-
     await screen.findByText('Copper');
-    fireEvent.click(screen.getByRole('button', { name: /Map & Data Filters/i }));
+    return within(screen.getByTestId('matrix-map-measurement-table-scroll')).getByTestId('matrix-map-row-result');
+  }
 
-    const table = screen.getByTestId('matrix-map-measurement-table-scroll');
-    expect(within(table).getByText('Censored')).toBeInTheDocument();
-    expect(within(table).queryByText('Detected')).not.toBeInTheDocument();
+  it('censored true with a consistent "<" and limit reads "<limit", never the plain value', async () => {
+    const cell = await resultCellFor({ censored: true, qualifier: '<', detection_limit: 0.5, value: 0.5 });
+    expect(cell).toHaveTextContent('<0.5');
+    expect(cell.getAttribute('data-result-kind')).toBe('less_than');
   });
 
-  it('renders "Detected" when censored is false', async () => {
-    rpcMock.mockResolvedValue({
-      data: [{ ...measurementRows()[0], censored: false }],
-      error: null,
-    });
-    useMatrixMapSelectionStore.setState({
-      selectedSampleIds: ['sample-a'],
-      selectedSampleId: null,
-    });
-
-    renderPanel();
-
-    await screen.findByText('Copper');
-    fireEvent.click(screen.getByRole('button', { name: /Map & Data Filters/i }));
-
-    const table = screen.getByTestId('matrix-map-measurement-table-scroll');
-    expect(within(table).getByText('Detected')).toBeInTheDocument();
-    expect(within(table).queryByText('Censored')).not.toBeInTheDocument();
+  it('censored true without a qualifier or limit reads "Check result", not a detection', async () => {
+    const cell = await resultCellFor({ censored: true });
+    expect(cell).toHaveTextContent('Check result');
+    expect(cell).not.toHaveTextContent('12.5');
   });
 
-  it('renders an "unknown" badge, not "Detected", when censored is null', async () => {
-    rpcMock.mockResolvedValue({
-      data: [{ ...measurementRows()[0], censored: null }],
-      error: null,
-    });
-    useMatrixMapSelectionStore.setState({
-      selectedSampleIds: ['sample-a'],
-      selectedSampleId: null,
-    });
-
-    renderPanel();
-
-    await screen.findByText('Copper');
-    fireEvent.click(screen.getByRole('button', { name: /Map & Data Filters/i }));
-
-    const table = screen.getByTestId('matrix-map-measurement-table-scroll');
-    expect(within(table).getByText('unknown')).toBeInTheDocument();
-    expect(within(table).queryByText('Detected')).not.toBeInTheDocument();
-    expect(within(table).queryByText('Censored')).not.toBeInTheDocument();
+  it('censored false shows the received value once', async () => {
+    const cell = await resultCellFor({ censored: false });
+    expect(cell).toHaveTextContent(/^12\.5$/);
+    expect(cell.getAttribute('data-result-kind')).toBe('measured');
   });
 
-  it('row click requests map pan through the selection store', async () => {
+  it('censored null reads "Status unknown", not the value as a detection', async () => {
+    const cell = await resultCellFor({ censored: null });
+    expect(cell).toHaveTextContent('Status unknown');
+    expect(cell).not.toHaveTextContent('12.5');
+  });
+
+  it('row click opens the record details and never pans or changes the selection; Show on map pans on request', async () => {
     rpcMock.mockResolvedValue({ data: [measurementRows()[0]], error: null });
     useMatrixMapSelectionStore.setState({
       selectedSampleIds: ['sample-a'],
       selectedSampleId: null,
     });
 
-    renderPanel();
+    renderPanel({ locationLookup: lookupFor() });
     await screen.findByText('Copper');
-    fireEvent.click(screen.getByRole('button', { name: /Map & Data Filters/i }));
 
     await act(async () => {
       fireEvent.click(screen.getByText('STA-1'));
     });
+    const region = screen.getByTestId('matrix-map-measurements-record-detail');
+    expect(region).toBeVisible();
+    expect(within(region).getByTestId('matrix-map-measurements-record-title')).toHaveTextContent('Copper at STA-1, 2026-01-02');
+    expect(useMatrixMapSelectionStore.getState().panRequestSeq).toBe(0);
+    expect(useMatrixMapSelectionStore.getState().panRequestedSampleId).toBeNull();
+    expect(useMatrixMapSelectionStore.getState().selectedSampleIds).toEqual(['sample-a']);
+
+    await act(async () => {
+      fireEvent.click(within(region).getByRole('button', { name: 'Show on map' }));
+    });
     expect(useMatrixMapSelectionStore.getState().panRequestedSampleId).toBe('sample-a');
+    expect(useMatrixMapSelectionStore.getState().panRequestSeq).toBe(1);
     expect(useMatrixMapSelectionStore.getState().selectedSampleIds).toEqual(['sample-a']);
   });
 
-  it('row click on an unlocated row highlights it but does not request a map pan', async () => {
+  it('an unlocated row opens its details, reads No location, and offers no Show on map action', async () => {
     rpcMock.mockResolvedValue({
       data: [{ ...measurementRows()[0], coordinate_quality_tier: null }],
       error: null,
@@ -542,13 +562,15 @@ describe('MatrixMapRightPanel', () => {
       selectedSampleId: null,
     });
 
-    renderPanel();
+    renderPanel({ locationLookup: lookupFor({ ...MAP_DATA, visible_samples: [] }, ['sample-a']) });
     await screen.findByText('Copper');
-    fireEvent.click(screen.getByRole('button', { name: /Map & Data Filters/i }));
 
     await act(async () => {
       fireEvent.click(screen.getByText('STA-1'));
     });
+    const region = screen.getByTestId('matrix-map-measurements-record-detail');
+    expect(within(region).getByTestId('matrix-map-measurements-record-location')).toHaveTextContent('No location');
+    expect(within(region).queryByRole('button', { name: 'Show on map' })).toBeNull();
     expect(useMatrixMapSelectionStore.getState().panRequestedSampleId).toBeNull();
     expect(useMatrixMapSelectionStore.getState().panRequestSeq).toBe(0);
     expect(useMatrixMapSelectionStore.getState().selectedSampleIds).toEqual(['sample-a']);
