@@ -54,7 +54,7 @@ import {
   type SourceIndex,
 } from './MatrixMapSourceSummary';
 import {
-  censoringStatusText,
+  censoringField,
   formatMeasurementResult,
   type ResultDisplay,
 } from './measurementResult';
@@ -1217,7 +1217,7 @@ function MeasurementRecordBody({
             { label: 'Unit', value: received(row.unit) },
             { label: 'Qualifier', value: received(row.qualifier) },
             { label: 'Detection limit', value: received(row.detection_limit), testId: 'matrix-map-record-detection-limit' },
-            { label: 'Censoring status', value: censoringStatusText(row.censored) },
+            { ...censoringField(display, row.censored), testId: 'matrix-map-record-censoring' },
             { label: 'Medium', value: row.medium === '' ? 'Not recorded' : row.medium },
             { label: 'Date', value: displayDate(row) },
           ]}

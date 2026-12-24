@@ -844,6 +844,63 @@ describe('Record details: focus, explicit pan and attribution', () => {
     expect(within(screen.getByRole('table')).getAllByTestId('matrix-map-row-details')[1]).toHaveAttribute('aria-expanded', 'false');
   });
 
+  it('conflicting rows: the record details show the warning and raw values, never a contradictory conclusion', async () => {
+    const noLeak = /\bdetected\b|below the detection limit|Censored \(|Not censored/i;
+    const cases: Array<[Record<string, unknown>, string, string]> = [
+      [{ censored: false, qualifier: '<', value: 0.05, detection_limit: 0.05 }, '<', 'No'],
+      [{ censored: true, qualifier: '>', value: 0.05, detection_limit: 0.05 }, '>', 'Yes'],
+      // "Limit unavailable" and a stored value that differs from the limit: also flagged, same reading.
+      [{ censored: true, qualifier: '<', value: 0.05, detection_limit: null }, '<', 'Yes'],
+      [{ censored: true, qualifier: '<', value: 0.1, detection_limit: 0.05 }, '<', 'Yes'],
+    ];
+    for (const [over, qualifier, flag] of cases) {
+      answer([wireRow(over)]);
+      const { unmount } = renderWith(LOOKUP);
+      const table = await screen.findByRole('table');
+      const expected = over.detection_limit === null ? 'Limit unavailable' : 'Check result';
+      expect(within(table).getByTestId('matrix-map-row-result')).toHaveTextContent(expected);
+      fireEvent.click(within(table).getByTestId('matrix-map-row-details'));
+      const region = screen.getByTestId('matrix-map-measurements-record-detail');
+      const result = within(region).getByTestId('matrix-map-record-result');
+      expect(result).toHaveTextContent(expected);
+      expect(result).toHaveTextContent(`"${qualifier}"`);
+      // Raw received values and the plain raw flag remain.
+      expect(within(region).getByTestId('matrix-map-record-value')).toHaveTextContent(String(over.value));
+      expect(within(region).getByTestId('matrix-map-record-detection-limit')).toHaveTextContent(
+        over.detection_limit === null ? 'Not provided' : String(over.detection_limit),
+      );
+      expect(region).toHaveTextContent(`Qualifier${qualifier}`);
+      const censoring = within(region).getByTestId('matrix-map-record-censoring');
+      expect(censoring).toHaveTextContent(new RegExp(`^${flag}$`));
+      expect(region).toHaveTextContent(`Censoring flag as received${flag}`);
+      // No detected / not detected / below-limit conclusion anywhere in the Result section.
+      const resultSection = result.closest('section')!;
+      expect(resultSection.textContent).not.toMatch(noLeak);
+      unmount();
+      useMatrixMapMeasurementStore.getState().clear();
+    }
+  });
+
+  it('supported and unknown controls keep their reading in the record details', async () => {
+    const cases: Array<[Record<string, unknown>, string, string, string]> = [
+      [{ censored: false, value: 3 }, '3', 'Censoring status', 'Not censored (detected)'],
+      [{ censored: true, qualifier: '<', detection_limit: '0.050', value: 0.05 }, '<0.050', 'Censoring status', 'Censored (below the detection limit)'],
+      [{ censored: null, value: 7 }, 'Status unknown', 'Censoring flag as received', 'Not provided'],
+    ];
+    for (const [over, resultText, label, value] of cases) {
+      answer([wireRow(over)]);
+      const { unmount } = renderWith(LOOKUP);
+      const table = await screen.findByRole('table');
+      expect(within(table).getByTestId('matrix-map-row-result')).toHaveTextContent(resultText);
+      fireEvent.click(within(table).getByTestId('matrix-map-row-details'));
+      const region = screen.getByTestId('matrix-map-measurements-record-detail');
+      expect(within(region).getByTestId('matrix-map-record-result')).toHaveTextContent(resultText);
+      expect(region).toHaveTextContent(`${label}${value}`);
+      unmount();
+      useMatrixMapMeasurementStore.getState().clear();
+    }
+  });
+
   it('twin rows without measurement ids rebind to the same record after a reorder', async () => {
     const a = wireRow({ measurement_id: null, source_dra_id: 'dra-1', source_dra_title: 'First Synthetic Title' });
     const b = wireRow({ measurement_id: null, source_dra_id: 'dra-2', source_dra_title: 'Second Synthetic Title' });

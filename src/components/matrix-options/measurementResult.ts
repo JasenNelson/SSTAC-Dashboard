@@ -84,13 +84,13 @@ export function formatMeasurementResult(row: ResultFields): ResultDisplay {
 
   if (row.censored === true) {
     if (qualifier === '') {
-      return check('Marked as censored, but no "<" qualifier was provided.');
+      return check('The censoring flag is Yes, but no "<" qualifier was provided.');
     }
     if (qualifier !== '<') {
       return check(
         OPERATOR_CHARS.test(qualifier)
-          ? `Marked as censored with the qualifier "${qualifier}", which is not a single "<" (unsupported or repeated operator).`
-          : `Marked as censored with the qualifier "${qualifier}", whose meaning is not established here.`,
+          ? `The censoring flag is Yes with the qualifier "${qualifier}", which is not a single "<" (unsupported or repeated operator).`
+          : `The censoring flag is Yes with the qualifier "${qualifier}", whose meaning is not established here.`,
       );
     }
     const limit = validLimitText(row.detection_limit);
@@ -101,15 +101,15 @@ export function formatMeasurementResult(row: ResultFields): ResultDisplay {
         qualifierNote: null,
         explanation:
           row.detection_limit === null
-            ? 'Below the detection limit, but no detection limit was provided.'
-            : `Below the detection limit, but the detection limit received (${receivedText(row.detection_limit)}) is not a valid positive number.`,
+            ? 'The censoring flag is Yes with "<", but no detection limit was provided.'
+            : `The censoring flag is Yes with "<", but the detection limit received (${receivedText(row.detection_limit)}) is not a valid positive number.`,
       };
     }
     if (row.value !== null) {
       const valueText = numericText(row.value);
       if (valueText === null || Number(valueText) !== Number(limit)) {
         return check(
-          `Marked below the detection limit of ${limit}, but the stored value (${receivedText(row.value)}) differs from that limit.`,
+          `The censoring flag is Yes with "<" and a limit of ${limit}, but the stored value (${receivedText(row.value)}) differs from that limit.`,
         );
       }
     }
@@ -123,14 +123,14 @@ export function formatMeasurementResult(row: ResultFields): ResultDisplay {
 
   // censored === false: a measured (detected) result.
   if (OPERATOR_CHARS.test(qualifier)) {
-    return check(`Marked as not censored, but the qualifier "${qualifier}" is a comparison operator.`);
+    return check(`The censoring flag is No, but the qualifier "${qualifier}" is a comparison operator.`);
   }
   if (row.value === null) {
-    return check('Marked as a measured result, but no value was provided.');
+    return check('The censoring flag is No, but no value was provided.');
   }
   const valueText = numericText(row.value);
   if (valueText === null) {
-    return check(`Marked as a measured result, but the value received (${receivedText(row.value)}) is not a plain number.`);
+    return check(`The censoring flag is No, but the value received (${receivedText(row.value)}) is not a plain number.`);
   }
   return {
     kind: 'measured',
@@ -143,8 +143,27 @@ export function formatMeasurementResult(row: ResultFields): ResultDisplay {
   };
 }
 
-/** Plain-language censoring status for the record details. */
+/** Plain-language censoring status, for a SUPPORTED result only (see censoringField). */
 export function censoringStatusText(censored: boolean | null): string {
   if (censored === null) return 'Not provided';
   return censored ? 'Censored (below the detection limit)' : 'Not censored (detected)';
+}
+
+/** The raw censoring flag exactly as recorded, in plain language, with no interpretation. */
+export function censoringFlagText(censored: boolean | null): string {
+  if (censored === null) return 'Not provided';
+  return censored ? 'Yes' : 'No';
+}
+
+/**
+ * The censoring field of the record details, consistent with the Result. Only a supported result (a
+ * measured value, or an exact "<limit") gets the interpreted status; a flagged or uncertain result
+ * ("Check result", "Limit unavailable", "Status unknown") shows the raw flag as received, so the
+ * details never assert detected, not detected or below a limit from that flag alone.
+ */
+export function censoringField(display: ResultDisplay, censored: boolean | null): { label: string; value: string } {
+  if (display.kind === 'measured' || display.kind === 'less_than') {
+    return { label: 'Censoring status', value: censoringStatusText(censored) };
+  }
+  return { label: 'Censoring flag as received', value: censoringFlagText(censored) };
 }
