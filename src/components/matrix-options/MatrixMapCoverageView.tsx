@@ -7,7 +7,7 @@
 //
 // Plain ASCII only (code point <= 127).
 
-import { useMemo, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import { cn } from '@/utils/cn';
 import {
   COVERAGE_PAGE_SIZE,
@@ -19,8 +19,19 @@ import {
   type PositionKind,
   type SourcePositionRow,
 } from '@/lib/matrix-map/coverage';
-import { buildReleaseControlMap, MAX_EXPORT_SELECTED_SAMPLE_IDS, releaseNotesFor } from '@/lib/matrix-map/s8-release';
+import { buildReleaseControlMap, MAX_EXPORT_SELECTED_SAMPLE_IDS, type RowsReleaseState } from '@/lib/matrix-map/s8-release';
 import { useMatrixMapCoverageStore } from '@/stores/matrix-map/coverageStore';
+import {
+  MatrixMapSourceSummary,
+  SourceOrdinalBadge,
+  RowCaveatDetail,
+  hasCaveat,
+  rowCaveatDetailId,
+  rowReleaseCue,
+  sourceKeyOf,
+  sourceLabel,
+  type SourceSummaryItem,
+} from './MatrixMapSourceSummary';
 
 const COVERAGE_HEADERS = [
   'Sample',
@@ -60,6 +71,48 @@ export const COVERAGE_EXPORT_CAP_TEXT =
 
 export const COVERAGE_EXPORT_NOTE =
   `The CSV exports the filtered records of up to ${MAX_EXPORT_SELECTED_SAMPLE_IDS} selected samples. A cell starting with '-', '=', '+', '@', a tab or a carriage return is prefixed with an apostrophe.`;
+
+export const COVERAGE_TITLE_NOT_ON_PAGE = 'title not shown on this page';
+export const COVERAGE_SOURCE_SCOPE_TEXT =
+  'Sources of all recorded positions in this selection (all pages). Titles come only from the records on the current page.';
+
+/**
+ * Source entries for the Coverage view. The source list and release state come from the whole
+ * response (counts_by_dra is unfiltered; release_controlled_dras travels with it); titles are known
+ * only for sources that appear on the current page, and that is labelled, never inferred.
+ */
+export function coverageSourceItems(
+  countsByDra: ReadonlyArray<{ source_dra_id: string }>,
+  pageRows: ReadonlyArray<{ source_dra_id: string | null; source_dra_title: string | null }>,
+): SourceSummaryItem[] {
+  const titles = new Map<string, string>();
+  const onPage = new Set<string>();
+  for (const row of pageRows) {
+    const key = sourceKeyOf(row.source_dra_id);
+    onPage.add(key);
+    if (row.source_dra_title && !titles.has(key)) titles.set(key, row.source_dra_title);
+  }
+  const items = new Map<string, SourceSummaryItem>();
+  const add = (draId: string | null) => {
+    const key = sourceKeyOf(draId);
+    if (items.has(key)) return;
+    const title = titles.get(key) ?? null;
+    items.set(key, {
+      key,
+      ordinal: items.size + 1,
+      draId,
+      title,
+      citation: null,
+      rowCount: 0,
+      // "Not shown on this page" only when the source truly has no record on this page; a source
+      // that is on the page without a title is simply untitled.
+      titleNote: draId !== null && title === null && !onPage.has(key) ? COVERAGE_TITLE_NOT_ON_PAGE : undefined,
+    });
+  };
+  for (const dra of countsByDra) add(dra.source_dra_id);
+  for (const row of pageRows) add(row.source_dra_id);
+  return Array.from(items.values());
+}
 
 export function coverageSummaryText(c: CoverageKindCounts): string {
   return `Recorded source positions for this selection: ${c.measured} measured, ${c.not_analyzed} not analyzed (as printed in the source), ${c.printed_less_than} printed less-than${uninterpretedPart(c.printed_uninterpreted)}. Only sources whose table positions were recorded appear here; for other sources a missing analyte is unknown. Source positions not yet loaded (pending or deferred) are not shown.`;
@@ -110,9 +163,23 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
   const retry = useMatrixMapCoverageStore((s) => s.retry);
   const [isExporting, setIsExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
+  // Positions whose caveat disclosure is open (by source occurrence id); see the Measurements table.
+  const [openCaveatRows, setOpenCaveatRows] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleCaveatRow = (rowKey: string) =>
+    setOpenCaveatRows((prev) => {
+      const next = new Set(prev);
+      if (next.has(rowKey)) next.delete(rowKey);
+      else next.add(rowKey);
+      return next;
+    });
 
   const releaseByDra = useMemo(
     () => buildReleaseControlMap(payload?.release_controlled_dras ?? []),
+    [payload],
+  );
+  const coverageRelease = useMemo<RowsReleaseState>(() => ({ status: 'ok', byDraId: releaseByDra }), [releaseByDra]);
+  const sourceItems = useMemo(
+    () => (payload ? coverageSourceItems(payload.counts_by_dra, payload.positions) : []),
     [payload],
   );
 
@@ -144,10 +211,7 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
   const filtersActive = kinds.length > 0 || columns.length > 0;
   const pageCount = Math.max(1, Math.ceil(payload.filtered_total / COVERAGE_PAGE_SIZE));
   const currentPage = Math.min(page, pageCount - 1);
-  const titleByDra = new Map<string, string>();
-  for (const row of payload.positions) {
-    if (row.source_dra_id && row.source_dra_title) titleByDra.set(row.source_dra_id, row.source_dra_title);
-  }
+  const sourceByKey = new Map(sourceItems.map((item) => [item.key, item]));
   const exportCapped = sampleIds.length > MAX_EXPORT_SELECTED_SAMPLE_IDS;
 
   return (
@@ -231,12 +295,23 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
             <ul data-testid="matrix-map-coverage-per-dra" className="list-disc pl-4">
               {payload.counts_by_dra.map((dra) => (
                 <li key={dra.source_dra_id}>
-                  {titleByDra.get(dra.source_dra_id) ?? dra.source_dra_id}: {dra.measured} measured, {dra.not_analyzed} not analyzed, {dra.printed_less_than} printed less-than{uninterpretedPart(dra.printed_uninterpreted)}
+                  {perDraLabel(sourceByKey.get(sourceKeyOf(dra.source_dra_id)))}: {dra.measured} measured, {dra.not_analyzed} not analyzed, {dra.printed_less_than} printed less-than{uninterpretedPart(dra.printed_uninterpreted)}
                 </li>
               ))}
             </ul>
           )}
         </div>
+      )}
+
+      {unfilteredTotal > 0 && (
+        <MatrixMapSourceSummary
+          scope="coverage"
+          testId="matrix-map-coverage-source-summary"
+          heading="Sources in this view"
+          scopeText={COVERAGE_SOURCE_SCOPE_TEXT}
+          items={sourceItems}
+          release={coverageRelease}
+        />
       )}
 
       {isAdmin && (
@@ -276,7 +351,7 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
             data-testid="matrix-map-coverage-table-scroll"
             className="min-h-[200px] flex-1 overflow-auto rounded-lg border border-slate-200 dark:border-slate-700"
           >
-            <table className="min-w-[1080px] text-left text-xs">
+            <table className="min-w-[860px] text-left text-xs">
               <thead className="text-slate-600 dark:text-slate-300">
                 <tr>
                   {COVERAGE_HEADERS.map((header) => (
@@ -288,9 +363,13 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {payload.positions.map((row) => {
-                  const isReleaseControlled = row.source_dra_id !== null && row.source_dra_id in releaseByDra;
+                  const rowDra = row.source_dra_id !== null ? releaseByDra[row.source_dra_id] : undefined;
+                  const isReleaseControlled = rowDra !== undefined;
+                  const source = sourceByKey.get(sourceKeyOf(row.source_dra_id));
+                  const sourceName = source ? sourceLabel(source) : (row.source_dra_title ?? '');
                   return (
-                    <tr key={row.source_occurrence_id} className="bg-white dark:bg-slate-950">
+                    <Fragment key={row.source_occurrence_id}>
+                    <tr className="bg-white dark:bg-slate-950">
                       <td className="px-2 py-2 font-semibold text-slate-800 dark:text-slate-100">{row.sample_station_id}</td>
                       <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
                         {row.date_precision === 'undated' || row.event_date === null ? 'undated' : row.event_date}
@@ -304,7 +383,12 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
                       <td className="px-2 py-2 text-slate-600 dark:text-slate-300">{COVERAGE_STATUS_LABEL[row.position_kind]}</td>
                       <td className="px-2 py-2 text-slate-600 dark:text-slate-300">{printedStoredText(row)}</td>
                       <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
-                        {row.source_dra_title ?? row.source_dra_id ?? ''}
+                        <span className="inline-flex max-w-[14rem] items-start gap-1">
+                          {source && <SourceOrdinalBadge ordinal={source.ordinal} label={sourceName} />}
+                          <span className="truncate" title={sourceName} aria-hidden={source ? true : undefined}>
+                            {sourceName}
+                          </span>
+                        </span>
                         {isReleaseControlled && (
                           <span
                             data-testid="matrix-map-coverage-release-controlled-marker"
@@ -315,9 +399,38 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
                         )}
                       </td>
                       <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
-                        {releaseNotesFor(row.source_dra_id, releaseByDra)}
+                        {rowDra && (
+                          <span className="inline-flex flex-wrap items-center gap-1">
+                            {rowReleaseCue(rowDra) !== '' && <span>{rowReleaseCue(rowDra)}</span>}
+                            {hasCaveat(rowDra) && source && (
+                              <button
+                                type="button"
+                                data-testid="matrix-map-coverage-row-caveat"
+                                aria-label={`Full caveat for source ${source.ordinal}`}
+                                aria-expanded={openCaveatRows.has(row.source_occurrence_id)}
+                                aria-controls={
+                                  openCaveatRows.has(row.source_occurrence_id)
+                                    ? rowCaveatDetailId('coverage', row.source_occurrence_id)
+                                    : undefined
+                                }
+                                onClick={() => toggleCaveatRow(row.source_occurrence_id)}
+                                className="rounded border border-amber-300 px-1 text-[10px] font-semibold text-amber-800 hover:bg-amber-50 dark:border-amber-700 dark:text-amber-200"
+                              >
+                                Caveat
+                              </button>
+                            )}
+                          </span>
+                        )}
                       </td>
                     </tr>
+                    {rowDra && hasCaveat(rowDra) && source && openCaveatRows.has(row.source_occurrence_id) && (
+                      <tr id={rowCaveatDetailId('coverage', row.source_occurrence_id)} className="bg-amber-50/60 dark:bg-amber-950/20">
+                        <td colSpan={COVERAGE_HEADERS.length} className="px-3 py-2">
+                          <RowCaveatDetail item={source} scope="coverage" release={coverageRelease} />
+                        </td>
+                      </tr>
+                    )}
+                    </Fragment>
                   );
                 })}
               </tbody>
@@ -348,6 +461,12 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin }: Props
       )}
     </div>
   );
+}
+
+function perDraLabel(item: SourceSummaryItem | undefined): string {
+  if (!item) return 'Source';
+  if (item.title !== null) return item.title;
+  return item.titleNote ? `Source ${item.ordinal} (${item.titleNote})` : sourceLabel(item);
 }
 
 function StateBox({ children, testId, tone }: { children: React.ReactNode; testId: string; tone?: 'amber' }) {

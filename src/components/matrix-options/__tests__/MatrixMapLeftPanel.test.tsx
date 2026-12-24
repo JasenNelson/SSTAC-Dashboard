@@ -25,7 +25,13 @@ import { useMatrixMapSelectionStore } from '@/stores/matrix-map/selectionStore';
 import { useMatrixMapMeasurementStore } from '@/stores/matrix-map/measurementStore';
 import type { MatrixMapMeasurementRow } from '@/stores/matrix-map/measurementStore';
 import { useMatrixMapReleaseControlStore } from '@/stores/matrix-map/releaseControlStore';
-import { MatrixMapLeftPanel } from '../MatrixMapLeftPanel';
+import {
+  MatrixMapLeftPanel,
+  UNCLASSIFIED_ELIGIBILITY_TEXT,
+  UNCLASSIFIED_INCLUDED_TEXT,
+  UNCLASSIFIED_PENDING_TEXT,
+  unclassifiedNoteText,
+} from '../MatrixMapLeftPanel';
 
 vi.mock('@/lib/admin-utils', () => ({
   checkCurrentUserAdminStatus: vi.fn(() => new Promise<boolean>(() => {})),
@@ -172,16 +178,126 @@ describe('MatrixMapLeftPanel -- PR-MAP-10 identify list wiring', () => {
 
   // S8 item C: the old text claimed unknown stations were EXCLUDED from UTL computation and
   // pointed at a non-interactive "Override ... here" span. stats.ts never excludes by
-  // classification, so the claim was false. Updated to the accurate statement.
-  it('states accurately that unclassified stations ARE included in statistics (no false EXCLUDED claim)', () => {
+  // classification, so the claim was false. DB clarity: the follow-up text then said unclassified
+  // stations ARE included, which is false whenever a release exclusion (S3) applies. The note now
+  // separates classification from eligibility and points at the computed counts.
+  it('separates classification from statistical eligibility (no EXCLUDED or included claim)', () => {
     useMatrixMapSelectionStore.setState({
       selectedSampleIds: ['ref-1', 'unk-1'],
       selectedSampleId: null,
     });
     renderPanel();
-    expect(screen.getByText(/are included in the statistics unless you exclude them/)).toBeInTheDocument();
+    // No rows loaded yet: release state pending -> neither an inclusion nor an exclusion claim.
+    expect(screen.getByTestId('matrix-map-left-panel-unclassified-note')).toHaveTextContent(UNCLASSIFIED_PENDING_TEXT);
+    expect(screen.queryByText(/are included in the statistics/)).not.toBeInTheDocument();
     expect(screen.queryByText(/EXCLUDED/)).not.toBeInTheDocument();
     expect(screen.queryByText(/Override their classification/)).not.toBeInTheDocument();
+  });
+
+  it('unclassified note follows the release state read with the rows', () => {
+    const plain = [{ source_dra_id: 'dra-plain' }];
+    const controlled = [{ source_dra_id: 'dra-held' }, { source_dra_id: 'dra-plain' }];
+    const held = { dra_id: 'dra-held', statistics_mode: 'S3' as const, release_caveat: null, on_hold: true };
+    // Deployment without release control, or no controlled row: the classification filter is the only lever.
+    expect(unclassifiedNoteText(plain, { status: 'baseline' })).toBe(UNCLASSIFIED_INCLUDED_TEXT);
+    expect(unclassifiedNoteText(plain, { status: 'ok', byDraId: { 'dra-held': held } })).toBe(UNCLASSIFIED_INCLUDED_TEXT);
+    // Controlled rows: eligibility follows release state, never equated with classification.
+    expect(unclassifiedNoteText(controlled, { status: 'ok', byDraId: { 'dra-held': held } })).toBe(UNCLASSIFIED_ELIGIBILITY_TEXT);
+    expect(UNCLASSIFIED_ELIGIBILITY_TEXT).toContain('Classification does not decide statistical eligibility.');
+    // Pending / unknown: no claim either way.
+    expect(unclassifiedNoteText(controlled, { status: 'pending' })).toBe(UNCLASSIFIED_PENDING_TEXT);
+    expect(unclassifiedNoteText(controlled, { status: 'unknown' })).toBe(UNCLASSIFIED_PENDING_TEXT);
+    expect(unclassifiedNoteText(controlled, null)).toBe(UNCLASSIFIED_PENDING_TEXT);
+  });
+
+  it('deployment without release control: the classification sentence even after a fetch error', () => {
+    useMatrixMapReleaseControlStore.getState().reset();
+    useMatrixMapReleaseControlStore.setState({ status: 'missing' });
+    useMatrixMapSelectionStore.setState({ selectedSampleIds: ['unk-1'], selectedSampleId: null });
+    useMatrixMapMeasurementStore.getState().setError('unk-1', 'Synthetic fetch failure');
+    renderPanel();
+    expect(screen.getByTestId('matrix-map-left-panel-unclassified-note')).toHaveTextContent(UNCLASSIFIED_INCLUDED_TEXT);
+    expect(screen.getByTestId('matrix-map-left-panel-unclassified-note').textContent).not.toMatch(/release/i);
+    useMatrixMapReleaseControlStore.getState().reset();
+  });
+
+  it('controlled rows read with the selection win even when the store says release control is missing', () => {
+    useMatrixMapReleaseControlStore.getState().reset();
+    useMatrixMapReleaseControlStore.setState({ status: 'missing', draStatus: 'missing' });
+    const held = { dra_id: 'dra-held', statistics_mode: 'S3' as const, release_caveat: null, on_hold: true };
+    useMatrixMapSelectionStore.setState({ selectedSampleIds: ['unk-1'], selectedSampleId: null });
+    useMatrixMapMeasurementStore.getState().setRows(
+      'unk-1',
+      [makeMeasurementRow({ sample_id: 'unk-1', source_dra_id: 'dra-held' } as never)],
+      { status: 'ok', byDraId: { 'dra-held': held } },
+    );
+    renderPanel();
+    expect(screen.getByTestId('matrix-map-left-panel-unclassified-note')).toHaveTextContent(UNCLASSIFIED_ELIGIBILITY_TEXT);
+    useMatrixMapReleaseControlStore.getState().reset();
+  });
+
+  it('release store error or reload: no inclusion claim while Statistics are withheld or pending', () => {
+    useMatrixMapReleaseControlStore.getState().reset();
+    useMatrixMapSelectionStore.setState({ selectedSampleIds: ['unk-1'], selectedSampleId: null });
+    useMatrixMapMeasurementStore.getState().setRows(
+      'unk-1',
+      [makeMeasurementRow({ sample_id: 'unk-1', source_dra_id: 'dra-plain' } as never)],
+      { status: 'ok', byDraId: {} },
+    );
+    useMatrixMapReleaseControlStore.setState({ status: 'ready', draStatus: 'error' });
+    renderPanel();
+    const note = () => screen.getByTestId('matrix-map-left-panel-unclassified-note');
+    expect(note()).toHaveTextContent(UNCLASSIFIED_PENDING_TEXT);
+    act(() => useMatrixMapReleaseControlStore.setState({ status: 'loading', draStatus: 'ok' }));
+    expect(note()).toHaveTextContent(UNCLASSIFIED_PENDING_TEXT);
+    act(() => useMatrixMapReleaseControlStore.setState({ status: 'ready', draStatus: 'ok' }));
+    expect(note()).toHaveTextContent(UNCLASSIFIED_INCLUDED_TEXT);
+    useMatrixMapReleaseControlStore.getState().reset();
+  });
+
+  it('controlled rows during a release reload or DRA error: pending, never a promise of counts', () => {
+    useMatrixMapReleaseControlStore.getState().reset();
+    const held = { dra_id: 'dra-held', statistics_mode: 'S3' as const, release_caveat: null, on_hold: true };
+    useMatrixMapSelectionStore.setState({ selectedSampleIds: ['unk-1'], selectedSampleId: null });
+    useMatrixMapMeasurementStore.getState().setRows(
+      'unk-1',
+      [makeMeasurementRow({ sample_id: 'unk-1', source_dra_id: 'dra-held' } as never)],
+      { status: 'ok', byDraId: { 'dra-held': held } },
+    );
+    useMatrixMapReleaseControlStore.setState({ status: 'loading', draStatus: 'ok' });
+    renderPanel();
+    const note = () => screen.getByTestId('matrix-map-left-panel-unclassified-note');
+    expect(note()).toHaveTextContent(UNCLASSIFIED_PENDING_TEXT);
+    act(() => useMatrixMapReleaseControlStore.setState({ status: 'ready', draStatus: 'error' }));
+    expect(note()).toHaveTextContent(UNCLASSIFIED_PENDING_TEXT);
+    act(() => useMatrixMapReleaseControlStore.setState({ status: 'ready', draStatus: 'ok' }));
+    expect(note()).toHaveTextContent(UNCLASSIFIED_ELIGIBILITY_TEXT);
+    useMatrixMapReleaseControlStore.getState().reset();
+  });
+
+  it('rows of a previous selection never drive the note for the current one', () => {
+    useMatrixMapReleaseControlStore.getState().reset();
+    // Release store settled, so only the selection key decides (idle would itself mean pending).
+    useMatrixMapReleaseControlStore.setState({ status: 'ready', draStatus: 'ok' });
+    const held = { dra_id: 'dra-held', statistics_mode: 'S3' as const, release_caveat: null, on_hold: true };
+    useMatrixMapSelectionStore.setState({ selectedSampleIds: ['ref-1', 'unk-1'], selectedSampleId: null });
+    // Store still holds the rows of the earlier selection 'ref-1' (key mismatch).
+    useMatrixMapMeasurementStore.getState().setRows(
+      'ref-1',
+      [makeMeasurementRow({ sample_id: 'ref-1', source_dra_id: 'dra-plain' } as never)],
+      { status: 'ok', byDraId: { 'dra-held': held } },
+    );
+    renderPanel();
+    expect(screen.getByTestId('matrix-map-left-panel-unclassified-note')).toHaveTextContent(UNCLASSIFIED_PENDING_TEXT);
+    // Rows for the current selection arrive: the note now follows them.
+    act(() => {
+      useMatrixMapMeasurementStore.getState().setRows(
+        'ref-1|unk-1',
+        [makeMeasurementRow({ sample_id: 'unk-1', source_dra_id: 'dra-held' } as never)],
+        { status: 'ok', byDraId: { 'dra-held': held } },
+      );
+    });
+    expect(screen.getByTestId('matrix-map-left-panel-unclassified-note')).toHaveTextContent(UNCLASSIFIED_ELIGIBILITY_TEXT);
   });
 
   // Phase 1: the stats-shell mounts MatrixMapSelectionStats.

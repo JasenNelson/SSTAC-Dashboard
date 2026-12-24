@@ -17,7 +17,7 @@
 //   - Root div changed from w-80 to w-full h-full to fill variable-width wrapper.
 // Plain ASCII only (code point <= 127).
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useMatrixMapIdentifyStore } from '@/stores/matrix-map/identifyStore';
 import { useMatrixMapSelectionStore } from '@/stores/matrix-map/selectionStore';
 import { IdentifiedFeaturesList } from '@/components/bn-rrm/map/IdentifiedFeaturesList';
@@ -30,7 +30,12 @@ import type {
 } from '@/app/(dashboard)/matrix-map/types';
 import { MatrixMapStatsShell } from './MatrixMapStatsShell';
 import { useMatrixMapReleaseControlStore } from '@/stores/matrix-map/releaseControlStore';
-import { MAX_EXPORT_SELECTED_SAMPLE_IDS, UNLOCATED_ERROR_MESSAGE } from '@/lib/matrix-map/s8-release';
+import { useMatrixMapMeasurementStore } from '@/stores/matrix-map/measurementStore';
+import {
+  MAX_EXPORT_SELECTED_SAMPLE_IDS,
+  UNLOCATED_ERROR_MESSAGE,
+  type RowsReleaseState,
+} from '@/lib/matrix-map/s8-release';
 
 interface MatrixMapLeftPanelProps {
   initialMapData: MatrixMapData;
@@ -75,6 +80,30 @@ export function MatrixMapLeftPanel({
   const addMultipleSamples = useMatrixMapSelectionStore((s) => s.addMultipleSamples);
   const toggleSampleSelection = useMatrixMapSelectionStore((s) => s.toggleSampleSelection);
   const composition = countSelectionComposition(selectedSamples);
+  const measurementRows = useMatrixMapMeasurementStore((s) => s.rows);
+  const rowsRelease = useMatrixMapMeasurementStore((s) => s.rowsRelease);
+  const measurementKey = useMatrixMapMeasurementStore((s) => s.selectedIdKey);
+  const measurementLoading = useMatrixMapMeasurementStore((s) => s.isLoading);
+  const releaseStoreStatus = useMatrixMapReleaseControlStore((s) => s.status);
+  const releaseDraError = useMatrixMapReleaseControlStore((s) => s.draStatus === 'error');
+  const currentSelectionKey = selectedSampleIds.join('|');
+  const unclassifiedText = useMemo(() => {
+    const rowsCurrent = !measurementLoading && measurementKey === currentSelectionKey;
+    const rowsControlled =
+      rowsCurrent && unclassifiedNoteText(measurementRows, rowsRelease) === UNCLASSIFIED_ELIGIBILITY_TEXT;
+    // Store says the S8 RPCs are missing: Statistics are not withheld by the store, so release-
+    // controlled rows read with the current selection (their own snapshot) get the eligibility
+    // wording; otherwise only the classification filter removes rows.
+    if (releaseStoreStatus === 'missing') {
+      return rowsControlled ? UNCLASSIFIED_ELIGIBILITY_TEXT : UNCLASSIFIED_INCLUDED_TEXT;
+    }
+    // Same conditions under which Statistics are pending or withheld (MatrixMapStatsShell): checked
+    // BEFORE the eligibility wording, so the note never points at counts that are not shown.
+    if (!rowsCurrent || releaseStoreStatus === 'idle' || releaseStoreStatus === 'loading' || releaseDraError) {
+      return UNCLASSIFIED_PENDING_TEXT;
+    }
+    return unclassifiedNoteText(measurementRows, rowsRelease);
+  }, [currentSelectionKey, measurementKey, measurementLoading, measurementRows, releaseDraError, releaseStoreStatus, rowsRelease]);
   const unknownCount = composition.unknown;
   const hasSelection = selectedSamples.length > 0;
   // Select-all stays within the export route's selection limit (luna M8 P2-3). Ids already selected
@@ -121,11 +150,13 @@ export function MatrixMapLeftPanel({
 
             {unknownCount > 0 && (
               <div className="rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-4">
-                <p className="text-xs text-amber-900 dark:text-amber-100 leading-relaxed">
+                <p
+                  data-testid="matrix-map-left-panel-unclassified-note"
+                  className="text-xs text-amber-900 dark:text-amber-100 leading-relaxed"
+                >
                   {unknownCount} selected {unknownCount === 1 ? 'station has' : 'stations have'} unclassified status.
                   {' '}
-                  Unclassified stations are included in the statistics unless you exclude them with the
-                  classification filter in the measurement workbench.
+                  {unclassifiedText}
                 </p>
               </div>
             )}
@@ -235,6 +266,35 @@ export function MatrixMapLeftPanel({
       </div>
     </div>
   );
+}
+
+// Classification (reference / impacted / unknown) describes the samples; it does not decide
+// statistical eligibility. Which sentence applies depends on the release state read with the rows:
+// - release-controlled rows present: eligibility follows release state; the Statistics block
+//   discloses displayed / eligible / excluded counts (S3 notice or eligibility line);
+// - release state known and no controlled rows (including deployments without release control):
+//   the classification filter is the only way rows leave the statistics (the prior accurate text);
+// - release state not known yet (pending / unknown): neither claim is made.
+export const UNCLASSIFIED_INCLUDED_TEXT =
+  'Unclassified stations are included in the statistics unless you exclude them with the classification filter in the measurement workbench.';
+export const UNCLASSIFIED_PENDING_TEXT =
+  'Classification does not decide statistical eligibility. Statistics follow the active filters and each source\'s release state once it has loaded.';
+export const UNCLASSIFIED_ELIGIBILITY_TEXT =
+  'Classification does not decide statistical eligibility. Eligible and excluded rows follow the active filters and each source\'s release state, and are shown under Statistics below. A classification filter cannot override a release exclusion.';
+
+export function unclassifiedNoteText(
+  rows: ReadonlyArray<{ source_dra_id: string | null }>,
+  rowsRelease: RowsReleaseState | null | undefined,
+): string {
+  const release = rowsRelease ?? { status: 'pending' as const };
+  if (release.status === 'pending' || release.status === 'unknown') return UNCLASSIFIED_PENDING_TEXT;
+  if (
+    release.status === 'ok' &&
+    rows.some((row) => row.source_dra_id !== null && row.source_dra_id in release.byDraId)
+  ) {
+    return UNCLASSIFIED_ELIGIBILITY_TEXT;
+  }
+  return UNCLASSIFIED_INCLUDED_TEXT;
 }
 
 function countSelectionComposition(samples: Array<{ classification: Classification }>) {

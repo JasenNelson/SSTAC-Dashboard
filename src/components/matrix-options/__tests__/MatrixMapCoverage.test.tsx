@@ -147,8 +147,13 @@ describe('N1 coverage in the right panel', () => {
     expect(within(rows[2]).getByText(LT_STATUS)).toBeInTheDocument();
     expect(within(rows[2]).getByText('<0.050 mg/kg (printed)')).toBeInTheDocument();
     // release notes + marker from the SAME snapshot (payload.release_controlled_dras)
-    expect(within(rows[0]).getByText('Held; Excluded from statistics; Synthetic caveat')).toBeInTheDocument();
+    // DB clarity: the row keeps the approved hold / exclusion cue; the caveat is in the source summary.
+    expect(within(rows[0]).getByText('Held; Excluded from statistics')).toBeInTheDocument();
+    expect(within(rows[0]).queryByText(/Synthetic caveat/)).not.toBeInTheDocument();
+    expect(within(rows[0]).getByTestId('matrix-map-coverage-row-caveat')).toBeInTheDocument();
     expect(within(rows[0]).getByTestId('matrix-map-coverage-release-controlled-marker')).toBeInTheDocument();
+    const summary = within(view).getByTestId('matrix-map-coverage-source-summary');
+    expect(within(summary).getByTestId('matrix-map-source-caveat').textContent).toBe('Synthetic caveat');
   });
 
   it('summary uses the UNFILTERED counts with the exact wording; per-DRA counts only when more than one DRA', async () => {
@@ -170,7 +175,27 @@ describe('N1 coverage in the right panel', () => {
       'Recorded source positions for this selection: 4 measured, 5 not analyzed (as printed in the source), 6 printed less-than. Only sources whose table positions were recorded appear here; for other sources a missing analyte is unknown. Source positions not yet loaded (pending or deferred) are not shown.',
     );
     expect(within(view).getByTestId('matrix-map-coverage-per-dra')).toBeInTheDocument();
-    expect(within(view).getByText(/dra-syn-2: 3 measured/)).toBeInTheDocument();
+    // A source whose title is not on the current page is labelled as such, never by its internal id.
+    expect(within(view).getByText(/Source 2 \(title not shown on this page\): 3 measured/)).toBeInTheDocument();
+    expect(within(view).queryByText(/dra-syn-2/)).not.toBeInTheDocument();
+  });
+
+  it('row Caveat control is a disclosure: complete caveat in a detail row directly under that position', async () => {
+    renderPanel();
+    select(['sample-a']);
+    const view = await openCoverage();
+    const rows = within(view).getAllByRole('row').slice(1);
+    const button = within(rows[0]).getByTestId('matrix-map-coverage-row-caveat');
+    expect(button).toHaveAttribute('aria-expanded', 'false');
+    button.focus();
+    fireEvent.click(button);
+    expect(button).toHaveAttribute('aria-expanded', 'true');
+    expect(document.activeElement).toBe(button);
+    const detail = document.getElementById(button.getAttribute('aria-controls')!)!;
+    expect(rows[0].nextElementSibling).toBe(detail);
+    expect(within(detail).getByTestId('matrix-map-row-caveat-text').textContent).toBe('Synthetic caveat');
+    fireEvent.click(button);
+    expect(within(view).queryByTestId('matrix-map-row-caveat-detail')).toBeNull();
   });
 
   it('single DRA: no per-DRA list', async () => {
