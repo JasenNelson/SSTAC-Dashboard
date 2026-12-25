@@ -230,7 +230,7 @@ describe('MatrixMapRightPanel', () => {
     const cells = within(screen.getByTestId('matrix-map-measurement-table-scroll')).getAllByTestId('matrix-map-row-location');
     expect(cells.map((c) => c.getAttribute('data-location-state'))).toEqual(['unavailable', 'unavailable']);
     expect(cells[0]).toHaveTextContent('Location unavailable');
-    expect(screen.getByTestId('matrix-map-measurement-source-summary-notes')).toHaveTextContent('Coordinates unavailable for 2 rows');
+    expect(screen.getByTestId('matrix-map-measurement-source-summary-warnings')).toHaveTextContent('Coordinates unavailable for 2 rows');
   });
 
   it('searches, selects, chips, and clears substance filters', async () => {

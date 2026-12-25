@@ -1,7 +1,7 @@
 'use client';
 
-// "What to know about these results" + source summary for the Measurement Workbench (Measurements
-// and Coverage views), and the shared source / release helpers used by both tables.
+// Compact "Sources and notes" summary for the Measurement Workbench (Measurements and Coverage
+// views), and the shared source / release helpers used by both tables.
 //
 // Sources are keyed by source identity (source_dra_id) within the current response -- never by title,
 // so two sources that share a title stay separate ("Source 1", "Source 2"). A plain title is shown
@@ -11,15 +11,16 @@
 // The complete, unaltered title, citation and release caveat are always available under
 // "Technical details" in each source's details.
 //
-// Release state is taken only from the release map read with the rows (RowsReleaseState). Restrictions
-// are shown once per source, visible even while its details are collapsed. "On hold" is said only for
-// a verified hold; "Excluded from statistics" is stated independently for statistics mode S3. A
-// statement shared by every row is made once (in the notes), and only when it really is uniform; rows
-// carry a compact cue only when the rows differ, or when the release state is pending / unknown.
+// Release state is taken only from the release map read with the rows (RowsReleaseState). The summary
+// starts collapsed; its always-visible part states each restriction once (for every source, or naming
+// the affected sources), plus every warning. "On hold" is said only for a verified hold; "Excluded from
+// statistics" is stated independently for statistics mode S3; a caveat is stated independently of both.
+// Rows carry a compact cue only when the rows differ, or when the release state is pending / unknown.
 //
 // No raw scroll APIs (project scroll-authority rule). Plain ASCII only (code point <= 127).
 
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
+import { ChevronDown, ChevronUp } from 'lucide-react';
 import { cn } from '@/utils/cn';
 import type { ReleaseControlledDra } from '@/app/(dashboard)/matrix-map/types';
 import type { RowsReleaseState } from '@/lib/matrix-map/s8-release';
@@ -307,7 +308,7 @@ export function ReleaseBadges({ kind, dra }: { kind: SourceReleaseKind; dra: Rel
         {restrictionParts(dra).map((part) => (
           <span key={part} data-testid="matrix-map-source-badge" className={cn(BADGE, AMBER)}>{part}</span>
         ))}
-        {hasCaveat(dra) && <span data-testid="matrix-map-source-badge" className={cn(BADGE, AMBER)}>Caveat applies</span>}
+        {hasCaveat(dra) && <span data-testid="matrix-map-source-badge" className={cn(BADGE, AMBER)}>{CAVEAT_APPLIES_LABEL}</span>}
       </span>
     );
   }
@@ -422,6 +423,92 @@ function sharedNames(items: readonly SourceSummaryItem[]): Map<string, number> {
   return shared;
 }
 
+/** A short line shown in the summary: a stable key and plain text (built from structured inputs, never parsed). */
+export interface SummaryLine {
+  key: string;
+  text: ReactNode;
+}
+
+/** One release statement for the compact area, said once, for every source or for the named subset. */
+export interface ReleaseCueGroup {
+  label: string;
+  /** Ordinals of the sources it applies to, or 'all' when every source in scope has it. */
+  sources: 'all' | number[];
+}
+
+function sourcesText(ordinals: readonly number[]): string {
+  return ordinals.length === 1 ? `Source ${ordinals[0]}` : `Sources ${ordinals.join(', ')}`;
+}
+
+/**
+ * Release statements for the compact area, each once. Pending and unknown states apply to every row.
+ * Otherwise each statement is evaluated per source, independently: hold, statistics exclusion and
+ * caveat never imply one another, and "Release-controlled" is said only for a controlled source with
+ * neither a hold nor an exclusion (the same rule as the row cue). A statement shared by every source is
+ * said once without names; otherwise the affected sources are named. Nothing when no source in scope
+ * is release-controlled (no release vocabulary for ordinary data).
+ */
+export function releaseCueGroups(items: readonly SourceSummaryItem[], release: RowsReleaseState): ReleaseCueGroup[] {
+  if (items.length === 0) return [];
+  if (release.status === 'pending') return [{ label: RELEASE_PENDING_LABEL, sources: 'all' }];
+  if (release.status === 'unknown') return [{ label: RELEASE_UNKNOWN_LABEL, sources: 'all' }];
+  const tests: ReadonlyArray<[string, (dra: ReleaseControlledDra) => boolean]> = [
+    [RELEASE_CONTROLLED_LABEL, (dra) => restrictionParts(dra).length === 0],
+    [ON_HOLD_LABEL, (dra) => dra.on_hold === true],
+    [EXCLUDED_FROM_STATISTICS_LABEL, (dra) => dra.statistics_mode === 'S3'],
+    [CAVEAT_APPLIES_LABEL, (dra) => hasCaveat(dra)],
+  ];
+  const groups: ReleaseCueGroup[] = [];
+  for (const [label, applies] of tests) {
+    const affected = items.filter((item) => {
+      const { kind, dra } = sourceReleaseOf(item.draId, release);
+      return kind === 'controlled' && dra !== null && applies(dra);
+    });
+    if (affected.length === 0) continue;
+    groups.push({ label, sources: affected.length === items.length ? 'all' : affected.map((item) => item.ordinal) });
+  }
+  return groups;
+}
+
+/** Attribution problems, visible in the compact area: missing source, title or citation, differing metadata. */
+export function attributionWarnings(items: readonly SourceSummaryItem[], scope: 'measurements' | 'coverage'): SummaryLine[] {
+  const out: SummaryLine[] = [];
+  const unit = scope === 'measurements' ? ['row', 'rows'] : ['recorded position', 'recorded positions'];
+  for (const item of items) {
+    if (item.draId !== null) continue;
+    const n = scope === 'measurements' ? item.rowCount : item.recordCount;
+    out.push({
+      key: 'no-source',
+      text: n !== undefined && n > 0 ? `Source not recorded for ${plural(n, unit[0], unit[1])}.` : 'Source not recorded for some records.',
+    });
+  }
+  const untitled = items.filter((item) => item.draId !== null && item.title === null && !item.titleNote && !hasMetadataConflict(item));
+  if (untitled.length > 0) out.push({ key: 'no-title', text: `Title blank or not provided: ${sourcesText(untitled.map((i) => i.ordinal))}.` });
+  // Measurements rows carry a citation; a source whose citation is missing or blank is said so (Coverage
+  // records never carry one, which its source details state).
+  if (scope === 'measurements') {
+    const uncited = items.filter((item) => item.draId !== null && !hasMetadataConflict(item)
+      && (item.citation === null || item.citation.trim() === ''));
+    if (uncited.length > 0) out.push({ key: 'no-citation', text: `Citation blank or not provided: ${sourcesText(uncited.map((i) => i.ordinal))}.` });
+  }
+  const conflicting = items.filter((item) => item.draId !== null && hasMetadataConflict(item));
+  if (conflicting.length > 0) {
+    out.push({ key: 'conflict', text: `Differing or partly missing titles or citations received: ${sourcesText(conflicting.map((i) => i.ordinal))}.` });
+  }
+  return out;
+}
+
+export const CAVEAT_APPLIES_LABEL = 'Caveat applies';
+export const SOURCES_AND_NOTES_LABEL = 'Sources and notes';
+
+/**
+ * Compact source summary for both workbench views. Always visible, in one short area: the disclosure
+ * "Sources and notes (N)", the scoped count line, each release statement once (named sources when they
+ * differ) and every warning. The disclosure (a button with aria-expanded; keyboard and touch) reveals
+ * the explanatory notes and the per-source list with each source's restrictions and its details. The
+ * expanded part stays mounted (hidden when collapsed); only it scrolls (up to 40vh tall), and the
+ * compact part is never clipped (when space is short the workbench body scrolls instead).
+ */
 export function MatrixMapSourceSummary({
   scope,
   heading,
@@ -430,84 +517,145 @@ export function MatrixMapSourceSummary({
   release,
   testId,
   notes = [],
+  warnings = [],
   inert = false,
+  expanded: expandedProp,
+  onExpandedChange,
 }: {
   scope: 'measurements' | 'coverage';
   heading: string;
-  scopeText: string;
+  /** The scoped count line (always visible). */
+  scopeText: ReactNode;
   items: readonly SourceSummaryItem[];
   release: RowsReleaseState;
   testId: string;
-  /** Plain notes shown under "What to know about these results" (shared statements, limitations). */
-  notes?: readonly ReactNode[];
+  /** Explanatory notes, shown when expanded. */
+  notes?: readonly SummaryLine[];
+  /** Warnings, always visible (incomplete results, location problems, coverage limits). */
+  warnings?: readonly SummaryLine[];
   /** True while the record details cover this summary (its controls are then not reachable). */
   inert?: boolean;
+  /** Controlled open state (the panel keeps it across pages); uncontrolled (collapsed first) without it. */
+  expanded?: boolean;
+  onExpandedChange?: (expanded: boolean) => void;
 }) {
+  const [ownExpanded, setOwnExpanded] = useState(false);
+  const expanded = expandedProp ?? ownExpanded;
+  const setExpanded = (next: boolean) => {
+    if (expandedProp === undefined) setOwnExpanded(next);
+    onExpandedChange?.(next);
+  };
   if (items.length === 0) return null;
   const showRelease = releaseVocabularyApplies(items, release);
   const shared = sharedNames(items);
+  const cues = showRelease ? releaseCueGroups(items, release) : [];
+  const allWarnings = [...attributionWarnings(items, scope), ...warnings];
+  const regionId = `${testId}-details`;
   return (
     <section
       data-testid={testId}
       aria-labelledby={`${testId}-heading`}
       inert={inert || undefined}
-      className="max-h-[26vh] shrink-0 space-y-2 overflow-y-auto rounded-lg border border-slate-200 bg-white p-3 text-xs dark:border-slate-700 dark:bg-slate-900/30"
+      className="flex flex-col rounded-lg border border-slate-200 bg-white text-xs dark:border-slate-700 dark:bg-slate-900/30"
     >
-      <div className="space-y-1">
-        <h4 id={`${testId}-heading`} className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-          What to know about these results
-        </h4>
-        <ul data-testid={`${testId}-notes`} className="list-disc space-y-0.5 pl-4 text-[11px] text-slate-700 dark:text-slate-200">
-          <li>{scopeText}</li>
-          {notes.map((note, i) => (
-            <li key={i}>{note}</li>
-          ))}
+      {/* The compact part never shrinks or scrolls: when space is short the workbench body scrolls. */}
+      <div className="shrink-0 space-y-1 px-2 py-1">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <h4 id={`${testId}-heading`} className="m-0 text-xs font-semibold">
+            <button
+              type="button"
+              data-testid={`${testId}-toggle`}
+              aria-expanded={expanded}
+              aria-controls={regionId}
+              onClick={() => setExpanded(!expanded)}
+              className="inline-flex min-h-[24px] items-center gap-1 rounded px-1 text-blue-700 hover:bg-blue-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:text-blue-300 dark:hover:bg-blue-950/40"
+            >
+              {expanded ? <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" /> : <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />}
+              {SOURCES_AND_NOTES_LABEL} ({items.length})
+            </button>
+          </h4>
+          <span data-testid={`${testId}-scope`} className="text-[11px] text-slate-700 dark:text-slate-200">{scopeText}</span>
+        {cues.length > 0 && (
+          <ul data-testid={`${testId}-cues`} aria-label="Release restrictions" className="flex flex-wrap gap-1">
+            {cues.map((cue) => (
+              <li
+                key={cue.label}
+                data-testid="matrix-map-summary-cue"
+                data-scope={cue.sources === 'all' ? 'all' : 'some'}
+                className={cn(BADGE, AMBER, 'whitespace-normal')}
+              >
+                {cue.sources === 'all' ? cue.label : `${cue.label}: ${sourcesText(cue.sources)}`}
+              </li>
+            ))}
+          </ul>
+        )}
+        </div>
+        {allWarnings.length > 0 && (
+          <ul data-testid={`${testId}-warnings`} className="space-y-0.5 text-[11px] font-medium text-amber-900 dark:text-amber-100">
+            {allWarnings.map((line) => (
+              <li key={line.key}>{line.text}</li>
+            ))}
+          </ul>
+        )}
+      </div>
+      <div
+        id={regionId}
+        data-testid={`${testId}-expanded`}
+        hidden={!expanded}
+        className="max-h-[40vh] space-y-2 overflow-y-auto border-t border-slate-200 px-3 py-2 dark:border-slate-700"
+      >
+        {notes.length > 0 && (
+          <ul data-testid={`${testId}-notes`} className="list-disc space-y-0.5 pl-4 text-[11px] text-slate-700 dark:text-slate-200">
+            {notes.map((note) => (
+              <li key={note.key}>{note.text}</li>
+            ))}
+          </ul>
+        )}
+        <h5 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+          {heading}
+        </h5>
+        <ul className="space-y-2">
+          {items.map((item) => {
+            const label = sourceLabel(item);
+            const sameAs = shared.get(label);
+            const { kind, dra } = sourceReleaseOf(item.draId, release);
+            const descriptor = sourceDescriptor(item, scope);
+            return (
+              <li
+                key={item.key}
+                data-testid="matrix-map-source-entry"
+                className="space-y-1 border-b border-slate-100 pb-2 last:border-b-0 last:pb-0 dark:border-slate-800"
+              >
+                <div className="flex flex-wrap items-start gap-1.5">
+                  <SourceOrdinalBadge ordinal={item.ordinal} />
+                  <span data-testid="matrix-map-source-name" className="break-words font-semibold text-slate-800 dark:text-slate-100">
+                    {label}
+                  </span>
+                  {descriptor !== '' && (
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">{descriptor}</span>
+                  )}
+                  {sameAs !== undefined && sameAs !== item.ordinal && (
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">(same title as Source {sameAs}; a different source)</span>
+                  )}
+                </div>
+                {showRelease && <ReleaseBadges kind={kind} dra={dra} />}
+                <details data-testid="matrix-map-source-details" className="text-[11px] text-slate-600 dark:text-slate-300">
+                  <summary className="cursor-pointer font-semibold text-blue-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:text-blue-300">
+                    Source details
+                  </summary>
+                  <SourceDetailsBody
+                    item={item}
+                    scope={scope}
+                    release={release}
+                    showRelease={showRelease}
+                    caveatTestId="matrix-map-source-caveat"
+                  />
+                </details>
+              </li>
+            );
+          })}
         </ul>
       </div>
-      <h5 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-        {heading} ({items.length})
-      </h5>
-      <ul className="space-y-2">
-        {items.map((item) => {
-          const label = sourceLabel(item);
-          const sameAs = shared.get(label);
-          const { kind, dra } = sourceReleaseOf(item.draId, release);
-          const descriptor = sourceDescriptor(item, scope);
-          return (
-            <li
-              key={item.key}
-              data-testid="matrix-map-source-entry"
-              className="space-y-1 border-b border-slate-100 pb-2 last:border-b-0 last:pb-0 dark:border-slate-800"
-            >
-              <div className="flex flex-wrap items-start gap-1.5">
-                <SourceOrdinalBadge ordinal={item.ordinal} />
-                <span data-testid="matrix-map-source-name" className="break-words font-semibold text-slate-800 dark:text-slate-100">
-                  {label}
-                </span>
-                {descriptor !== '' && (
-                  <span className="text-[11px] text-slate-500 dark:text-slate-400">{descriptor}</span>
-                )}
-                {sameAs !== undefined && sameAs !== item.ordinal && (
-                  <span className="text-[11px] text-slate-500 dark:text-slate-400">(same title as Source {sameAs}; a different source)</span>
-                )}
-              </div>
-              {showRelease && <ReleaseBadges kind={kind} dra={dra} />}
-              <details data-testid="matrix-map-source-details" className="text-[11px] text-slate-600 dark:text-slate-300">
-                <summary className="cursor-pointer font-semibold text-blue-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:text-blue-300">
-                  Source details
-                </summary>
-                <SourceDetailsBody
-                  item={item}
-                  scope={scope}
-                  release={release}
-                  showRelease={showRelease}
-                  caveatTestId="matrix-map-source-caveat"
-                />
-              </details>
-            </li>
-          );
-        })}
-      </ul>
     </section>
   );
 }
