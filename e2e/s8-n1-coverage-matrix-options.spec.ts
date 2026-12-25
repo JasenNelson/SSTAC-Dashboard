@@ -119,6 +119,8 @@ test.describe('N1 coverage view (fixture mode)', () => {
     await expect(naRow).not.toContainText(/\bstored\b|\d\.\d/);
 
     // Filters change the rows.
+    await expect(view.getByTestId('matrix-map-coverage-filters-toggle')).toHaveAttribute('aria-expanded', 'false');
+    await view.getByTestId('matrix-map-coverage-filters-toggle').click();
     await view.getByRole('button', { name: 'Not analyzed', exact: true }).click();
     await expect(view.getByText(NA_STATUS)).toBeVisible();
     await expect(view.getByText(LT_STATUS)).toHaveCount(0);
