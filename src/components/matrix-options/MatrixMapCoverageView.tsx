@@ -9,6 +9,7 @@
 
 import React, { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { ChevronDown, ChevronUp } from 'lucide-react';
 import { cn } from '@/utils/cn';
 import {
   COVERAGE_PAGE_SIZE,
@@ -36,6 +37,7 @@ import {
   sourceLabel,
   sourceReleaseOf,
   type SourceSummaryItem,
+  type SummaryLine,
 } from './MatrixMapSourceSummary';
 import { resolveSampleLocation, type SampleLocationLookup, type SampleLocationState } from './sampleLocation';
 import {
@@ -66,6 +68,8 @@ export function coverageHeaders(showSource: boolean): string[] {
 }
 
 const COVERAGE_TABLE_REGION_ID = 'matrix-map-coverage-table-region';
+const COVERAGE_FILTERS_PANEL_ID = 'matrix-map-coverage-filters-panel';
+const COVERAGE_EXPORT_NOTE_ID = 'matrix-map-coverage-export-note';
 
 const KIND_CHIPS: ReadonlyArray<{ label: string; kind: PositionKind | null }> = [
   { label: 'All', kind: null },
@@ -152,8 +156,33 @@ export function coverageSourceItems(
   return Array.from(items.values());
 }
 
-export function coverageSummaryText(c: CoverageKindCounts): string {
-  return `Recorded source positions for this selection: ${c.measured} measured, ${c.not_analyzed} not analyzed (as printed in the source), ${c.printed_less_than} printed less-than${uninterpretedPart(c.printed_uninterpreted)}. Only sources whose table positions were recorded appear here; for other sources a missing analyte is unknown. Source positions not yet loaded (pending or deferred) are not shown.`;
+/**
+ * The always-visible count line: the selection's recorded positions by kind (unfiltered), and, only
+ * while coverage filters are active, the separate number of filtered matches.
+ */
+export function coverageScopeText(c: CoverageKindCounts, filteredTotal: number, filtersActive: boolean): string {
+  const base = `Selection: ${coverageTotal(c)} recorded source positions (${c.measured} measured, ${c.not_analyzed} not analyzed, ${c.printed_less_than} printed less-than${uninterpretedPart(c.printed_uninterpreted)}).`;
+  return filtersActive ? `${base} ${filteredTotal} match the current coverage filters.` : base;
+}
+
+export const COVERAGE_INCOMPLETE_TEXT =
+  'Coverage may be incomplete; a missing result is not proof the analyte is absent.';
+
+/** Always-visible Coverage warnings, from the unfiltered counts (never from page rows or text). */
+export function coverageWarnings(c: CoverageKindCounts, sharedCue: string | null): SummaryLine[] {
+  const out: SummaryLine[] = [];
+  if (c.printed_less_than > 0 && c.printed_uninterpreted > 0) {
+    out.push({ key: 'printed', text: 'Printed less-than values and printed tokens are shown as printed: not as detection limits, and tokens have no established meaning.' });
+  } else if (c.printed_less_than > 0) {
+    out.push({ key: 'printed', text: 'Printed less-than values are shown as printed, not as detection limits.' });
+  } else if (c.printed_uninterpreted > 0) {
+    out.push({ key: 'printed', text: 'Printed tokens are shown as printed; their meaning is not established.' });
+  }
+  out.push({ key: 'incomplete', text: COVERAGE_INCOMPLETE_TEXT });
+  if (sharedCue === null) {
+    out.push({ key: 'release-mixed', text: 'Release restrictions differ between sources; each affected record is marked in its Details column.' });
+  }
+  return out;
 }
 
 /** The "Printed / stored" cell text for one position. A NOT_ANALYZED position never shows a number. */
@@ -195,6 +224,9 @@ interface Props {
    * this view's own box. Without a slot (standalone use) it renders inline.
    */
   detailSlot?: HTMLElement | null;
+  /** "Sources and notes" open state held by the panel (kept across pages and reloads). */
+  summaryExpanded?: boolean;
+  onSummaryExpandedChange?: (expanded: boolean) => void;
 }
 
 /**
@@ -221,7 +253,16 @@ export function coverageLocationOf(
   return { state: 'unavailable', reason: 'The location state received for this record is not recognised.' };
 }
 
-export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin, locationLookup = null, onRecordOpenChange, detailSlot = null }: Props) {
+export function MatrixMapCoverageView({
+  expectedKey,
+  sampleIds,
+  isAdmin,
+  locationLookup = null,
+  onRecordOpenChange,
+  detailSlot = null,
+  summaryExpanded,
+  onSummaryExpandedChange,
+}: Props) {
   const status = useMatrixMapCoverageStore((s) => s.status);
   const heldKey = useMatrixMapCoverageStore((s) => s.key);
   const payload = useMatrixMapCoverageStore((s) => s.payload);
@@ -235,6 +276,7 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin, locatio
   const retry = useMatrixMapCoverageStore((s) => s.retry);
   const [isExporting, setIsExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const requestPanToSample = useMatrixMapSelectionStore((s) => s.requestPanToSample);
 
   const releaseByDra = useMemo(
@@ -285,6 +327,7 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin, locatio
   const region = (
     <RecordDetailRegion
       scope="coverage"
+      gapCancel="-mb-1.5"
       open={disclosure.openKey !== null}
       title={openRow ? `${openRow.printed_analyte} at ${coverageSampleLabel(openRow)}, ${coverageDate(openRow)}` : 'Refreshing this record'}
       onClose={disclosure.close}
@@ -307,7 +350,7 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin, locatio
   // a reload never unmounts an open record's focus target.
   const placedRegion = detailSlot ? createPortal(region, detailSlot) : region;
   const shell = (content: React.ReactNode) => (
-    <div className="flex flex-1 min-h-0 flex-col gap-3">
+    <div className="flex flex-1 min-h-0 flex-col gap-1.5">
       {placedRegion}
       {content}
     </div>
@@ -343,16 +386,82 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin, locatio
   const exportCapped = sampleIds.length > MAX_EXPORT_SELECTED_SAMPLE_IDS;
   const showSource = sourceItems.length > 1;
   const headers = coverageHeaders(showSource);
-  const notes: string[] = [];
-  if (sharedCue === null) notes.push('Release restrictions differ between sources; each affected record is marked in its Details column.');
-  else if (sharedCue !== '') notes.push(`All recorded positions in this selection: ${sharedCue}.`);
-  notes.push('Printed text and units are shown exactly as printed; no detection-limit meaning is assigned to a printed less-than value.');
+  const warnings = coverageWarnings(unfiltered, sharedCue);
+  const notes: SummaryLine[] = [];
+  if (sharedCue !== null && sharedCue !== '') notes.push({ key: 'release-all', text: `All recorded positions in this selection: ${sharedCue}.` });
+  notes.push({ key: 'printed', text: 'Printed text and units are shown exactly as printed.' });
+  notes.push({ key: 'recorded', text: 'Only sources whose table positions were recorded appear here; for other sources a missing analyte is unknown. Source positions not yet loaded (pending or deferred) are not shown.' });
+  notes.push({ key: 'titles', text: COVERAGE_SOURCE_SCOPE_TEXT });
+  if (payload.counts_by_dra.length > 1) {
+    notes.push({ key: 'per-source', text: (
+      <>
+        Recorded positions by source:
+        <ul data-testid="matrix-map-coverage-per-dra" className="list-disc pl-4">
+          {payload.counts_by_dra.map((dra) => (
+            <li key={dra.source_dra_id}>
+              {perDraLabel(sourceByKey.get(sourceKeyOf(dra.source_dra_id)))}: {dra.measured} measured, {dra.not_analyzed} not analyzed, {dra.printed_less_than} printed less-than{uninterpretedPart(dra.printed_uninterpreted)}
+            </li>
+          ))}
+        </ul>
+      </>
+    ) });
+  }
+  if (isAdmin) {
+    notes.push({ key: 'export', text: <span data-testid="matrix-map-coverage-export-note">{COVERAGE_EXPORT_NOTE}</span> });
+  }
+  const activeParts = [
+    ...kinds.map((kind) => KIND_CHIPS.find((chip) => chip.kind === kind)?.label ?? kind),
+    ...(columns.length > 0 ? [`${columns.length} ${columns.length === 1 ? 'analyte' : 'analytes'}`] : []),
+  ];
 
   return (
-    <div data-testid="matrix-map-coverage-view" className="flex flex-1 min-h-0 flex-col gap-3">
+    <div data-testid="matrix-map-coverage-view" className="flex flex-1 min-h-0 flex-col gap-1.5">
       {/* Record details (portalled to the workbench body's first-child slot when available). */}
       {placedRegion}
-      <div inert={recordOpen || undefined} className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-900/30">
+      <div inert={recordOpen || undefined} className="shrink-0 space-y-1">
+      {/* One toolbar row: the coverage filters disclosure (with its active cue) and the CSV export; the
+          expanded filter panel opens below it at full width. */}
+      <div className="rounded-lg border border-slate-200 bg-slate-50 dark:border-slate-700 dark:bg-slate-900/30">
+        <div className="flex items-center gap-2 pr-1">
+        <button
+          type="button"
+          data-testid="matrix-map-coverage-filters-toggle"
+          aria-expanded={filtersOpen}
+          aria-controls={COVERAGE_FILTERS_PANEL_ID}
+          onClick={() => setFiltersOpen(!filtersOpen)}
+          className="flex min-w-0 flex-1 items-center justify-between gap-2 px-3 py-2 text-left text-xs font-semibold uppercase tracking-wider text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200"
+        >
+          <span>
+            Coverage filters
+            {filtersActive && (
+              <span data-testid="matrix-map-coverage-filters-active" className="normal-case tracking-normal text-blue-700 dark:text-blue-300">
+                {' '}(Active: {activeParts.join(', ')})
+              </span>
+            )}
+          </span>
+          {filtersOpen ? <ChevronUp className="h-4 w-4 shrink-0" aria-hidden="true" /> : <ChevronDown className="h-4 w-4 shrink-0" aria-hidden="true" />}
+        </button>
+        {isAdmin && (
+          <button
+            type="button"
+            onClick={() => void exportCoverageRows({ sampleIds, kinds, columns, setIsExporting, setExportError })}
+            disabled={payload.filtered_total === 0 || isExporting || exportCapped}
+            aria-describedby={COVERAGE_EXPORT_NOTE_ID}
+            className={cn(
+              'shrink-0 rounded-md px-3 py-2 text-xs font-semibold',
+              payload.filtered_total === 0 || isExporting || exportCapped
+                ? 'cursor-not-allowed bg-slate-100 text-slate-400 dark:bg-slate-800 dark:text-slate-500'
+                : 'bg-slate-900 text-white hover:bg-slate-700 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white',
+            )}
+          >
+            {isExporting ? 'Exporting...' : 'Export coverage CSV'}
+          </button>
+        )}
+        {/* The export note is the button's description (always present); it is also listed, visibly,
+            under Sources and notes. */}
+        {isAdmin && <span id={COVERAGE_EXPORT_NOTE_ID} className="sr-only">{COVERAGE_EXPORT_NOTE}</span>}
+        </div>
+        <div id={COVERAGE_FILTERS_PANEL_ID} hidden={!filtersOpen} className="space-y-2 border-t border-slate-200 p-3 dark:border-slate-700">
         <div>
           <p className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">Status</p>
           <div className="flex flex-wrap gap-1">
@@ -422,65 +531,38 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin, locatio
             Clear coverage filters
           </button>
         )}
-      </div>
-
-      {unfilteredTotal > 0 && (
-        <div data-testid="matrix-map-coverage-summary" inert={recordOpen || undefined} className="space-y-1 text-xs text-slate-600 dark:text-slate-300">
-          <p>{coverageSummaryText(unfiltered)}</p>
-          {payload.counts_by_dra.length > 1 && (
-            <ul data-testid="matrix-map-coverage-per-dra" className="list-disc pl-4">
-              {payload.counts_by_dra.map((dra) => (
-                <li key={dra.source_dra_id}>
-                  {perDraLabel(sourceByKey.get(sourceKeyOf(dra.source_dra_id)))}: {dra.measured} measured, {dra.not_analyzed} not analyzed, {dra.printed_less_than} printed less-than{uninterpretedPart(dra.printed_uninterpreted)}
-                </li>
-              ))}
-            </ul>
-          )}
         </div>
+      </div>
+      {isAdmin && exportCapped && (
+        <p data-testid="matrix-map-coverage-export-cap" className="text-xs text-amber-700 dark:text-amber-300">
+          {COVERAGE_EXPORT_CAP_TEXT}
+        </p>
       )}
+      {isAdmin && exportError && <p className="text-xs text-red-600 dark:text-red-400">{exportError}</p>}
+      </div>
 
       {unfilteredTotal > 0 && (
         <MatrixMapSourceSummary
           scope="coverage"
           testId="matrix-map-coverage-source-summary"
           heading="Sources in this view"
-          scopeText={COVERAGE_SOURCE_SCOPE_TEXT}
+          scopeText={<span data-testid="matrix-map-coverage-summary">{coverageScopeText(unfiltered, payload.filtered_total, filtersActive)}</span>}
           items={sourceItems}
           release={coverageRelease}
+          warnings={warnings}
           notes={notes}
           inert={recordOpen}
+          expanded={summaryExpanded}
+          onExpandedChange={onSummaryExpandedChange}
         />
       )}
 
-      {isAdmin && (
-        <div className="space-y-2" inert={recordOpen || undefined}>
-          <button
-            type="button"
-            onClick={() => void exportCoverageRows({ sampleIds, kinds, columns, setIsExporting, setExportError })}
-            disabled={payload.filtered_total === 0 || isExporting || exportCapped}
-            className={cn(
-              'w-full rounded-md px-3 py-2 text-xs font-semibold',
-              payload.filtered_total === 0 || isExporting || exportCapped
-                ? 'cursor-not-allowed bg-slate-100 text-slate-400 dark:bg-slate-800 dark:text-slate-500'
-                : 'bg-slate-900 text-white hover:bg-slate-700 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white',
-            )}
-          >
-            {isExporting ? 'Exporting...' : 'Export coverage CSV'}
-          </button>
-          {exportCapped && (
-            <p data-testid="matrix-map-coverage-export-cap" className="text-xs text-amber-700 dark:text-amber-300">
-              {COVERAGE_EXPORT_CAP_TEXT}
-            </p>
-          )}
-          <p data-testid="matrix-map-coverage-export-note" className="text-[11px] text-slate-500 dark:text-slate-400">
-            {COVERAGE_EXPORT_NOTE}
-          </p>
-          {exportError && <p className="text-xs text-red-600 dark:text-red-400">{exportError}</p>}
-        </div>
-      )}
-
       {unfilteredTotal === 0 ? (
-        <StateBox testId="matrix-map-coverage-empty">{COVERAGE_EMPTY_TEXT}</StateBox>
+        // No summary is shown without recorded positions, so the coverage limit is stated here.
+        <StateBox testId="matrix-map-coverage-empty">
+          <p>{COVERAGE_EMPTY_TEXT}</p>
+          <p data-testid="matrix-map-coverage-empty-limit" className="mt-1 font-medium text-amber-900 dark:text-amber-100">{COVERAGE_INCOMPLETE_TEXT}</p>
+        </StateBox>
       ) : payload.filtered_total === 0 ? (
         <StateBox testId="matrix-map-coverage-empty-filtered">No recorded source positions match the current coverage filters.</StateBox>
       ) : (
@@ -492,13 +574,13 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin, locatio
             role="region"
             aria-label="Coverage records"
             tabIndex={0}
-            className="min-h-[200px] flex-1 overflow-auto rounded-lg border border-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:border-slate-700"
+            className="min-h-[9rem] flex-1 overflow-auto rounded-lg border border-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:border-slate-700"
           >
             <table className="min-w-[760px] w-full text-left text-xs">
               <thead className="text-slate-600 dark:text-slate-300">
                 <tr>
                   {headers.map((header) => (
-                    <th key={header} scope="col" className="sticky top-0 z-10 bg-slate-100 px-2 py-2 font-semibold dark:bg-slate-900">
+                    <th key={header} scope="col" className="sticky top-0 z-10 whitespace-nowrap bg-slate-100 px-2 py-2 font-semibold dark:bg-slate-900">
                       {header}
                     </th>
                   ))}
@@ -526,16 +608,16 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin, locatio
                         disclosure.toggle(key);
                       }}
                     >
-                      <td className="px-2 py-2 font-semibold text-slate-800 dark:text-slate-100">{coverageSampleLabel(row)}</td>
-                      <td className="px-2 py-2 text-slate-600 dark:text-slate-300">{coverageDate(row)}</td>
-                      <td className="px-2 py-2 text-slate-600 dark:text-slate-300">{row.printed_analyte}</td>
-                      <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
+                      <td className="whitespace-nowrap px-2 py-1.5 font-semibold text-slate-800 dark:text-slate-100">{coverageSampleLabel(row)}</td>
+                      <td className="whitespace-nowrap px-2 py-1.5 text-slate-600 dark:text-slate-300">{coverageDate(row)}</td>
+                      <td className="min-w-[8rem] px-2 py-1.5 text-slate-600 dark:text-slate-300">{row.printed_analyte}</td>
+                      <td className="min-w-[8rem] px-2 py-1.5 text-slate-600 dark:text-slate-300">
                         {coverageCatalogLabel(row)}
                       </td>
-                      <td className="px-2 py-2 text-slate-600 dark:text-slate-300">{COVERAGE_STATUS_LABEL[row.position_kind]}</td>
-                      <td className="px-2 py-2 text-slate-600 dark:text-slate-300">{printedStoredText(row)}</td>
+                      <td className="min-w-[7rem] px-2 py-1.5 text-slate-600 dark:text-slate-300">{COVERAGE_STATUS_LABEL[row.position_kind]}</td>
+                      <td className="whitespace-nowrap px-2 py-1.5 text-slate-600 dark:text-slate-300">{printedStoredText(row)}</td>
                       {showSource && (
-                        <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
+                        <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300">
                           <span className="inline-flex max-w-[12rem] items-start gap-1">
                             {source && <SourceOrdinalBadge ordinal={source.ordinal} label={sourceName} />}
                             <span className="truncate" aria-hidden={source ? true : undefined}>
@@ -544,7 +626,7 @@ export function MatrixMapCoverageView({ expectedKey, sampleIds, isAdmin, locatio
                           </span>
                         </td>
                       )}
-                      <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
+                      <td className="min-w-[6.5rem] px-2 py-1.5 text-slate-600 dark:text-slate-300">
                         <span className="inline-flex flex-wrap items-center gap-1">
                           {/* Persistent row attribution (see the Measurements table). */}
                           {!showSource && source && <SourceOrdinalBadge ordinal={source.ordinal} />}

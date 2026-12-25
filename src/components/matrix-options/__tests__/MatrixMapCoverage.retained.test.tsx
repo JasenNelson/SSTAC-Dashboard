@@ -12,7 +12,7 @@ import { useMatrixMapMeasurementStore } from '@/stores/matrix-map/measurementSto
 import { useMatrixMapReleaseControlStore } from '@/stores/matrix-map/releaseControlStore';
 import { useMatrixMapCoverageStore } from '@/stores/matrix-map/coverageStore';
 import { MatrixMapRightPanel } from '../MatrixMapRightPanel';
-import { analyteFacetHeading, coverageSummaryText, coverageTotal, printedStoredText } from '../MatrixMapCoverageView';
+import { analyteFacetHeading, coverageScopeText, coverageTotal, coverageWarnings, printedStoredText } from '../MatrixMapCoverageView';
 import { normalizeSourcePositionRow } from '@/lib/matrix-map/coverage';
 import {
   TABLE_R, counts, counts4, uninterpretedPosition, wirePayload, wirePayloadV2,
@@ -72,6 +72,12 @@ async function openCoverage() {
   return screen.findByTestId('matrix-map-coverage-view');
 }
 
+/** Coverage filters start collapsed (one toolbar row); open them before using a chip or facet. */
+function openCoverageFilters(view: HTMLElement) {
+  const toggle = within(view).getByTestId('matrix-map-coverage-filters-toggle');
+  if (toggle.getAttribute('aria-expanded') !== 'true') fireEvent.click(toggle);
+}
+
 describe('Coverage view: printed tokens and row-axis analytes', () => {
   beforeEach(() => {
     rpcMock.mockReset();
@@ -103,6 +109,7 @@ describe('Coverage view: printed tokens and row-axis analytes', () => {
     renderPanel();
     select(['sample-a']);
     const view = await openCoverage();
+    openCoverageFilters(view);
     fireEvent.click(within(view).getByRole('button', { name: 'Printed token' }));
     await waitFor(() => expect(coverageCalls.at(-1)).toMatchObject({ p_kinds: ['PRINTED_UNINTERPRETED'] }));
   });
@@ -116,8 +123,13 @@ describe('Coverage view: printed tokens and row-axis analytes', () => {
     select(['sample-a']);
     const view = await openCoverage();
     expect(within(view).getByTestId('matrix-map-coverage-summary')).toHaveTextContent(
-      `Recorded source positions for this selection: 4 measured, 5 not analyzed (as printed in the source), 6 printed less-than, 2 printed tokens (meaning not established).${S8_SUMMARY_TAIL}`,
+      'Selection: 17 recorded source positions (4 measured, 5 not analyzed, 6 printed less-than, 2 printed tokens (meaning not established)).',
     );
+    // The limits of coverage stay visible; the full explanation is in the expanded notes.
+    expect(within(view).getByTestId('matrix-map-coverage-source-summary-warnings')).toHaveTextContent(
+      'Printed less-than values and printed tokens are shown as printed: not as detection limits, and tokens have no established meaning.',
+    );
+    expect(within(view).getByTestId('matrix-map-coverage-source-summary-notes')).toHaveTextContent(S8_SUMMARY_TAIL.trim());
     const perDra = within(view).getByTestId('matrix-map-coverage-per-dra');
     expect(within(perDra).getByText(/Synthetic Retained DRA: 0 measured, 0 not analyzed, 0 printed less-than, 1 printed token \(meaning not established\)/)).toBeInTheDocument();
     expect(within(perDra).getByText(/^Synthetic DRA One: 1 measured, 1 not analyzed, 1 printed less-than$/)).toBeInTheDocument();
@@ -132,8 +144,12 @@ describe('Coverage view: printed tokens and row-axis analytes', () => {
     select(['sample-a']);
     const view = await openCoverage();
     expect(within(view).getByTestId('matrix-map-coverage-summary')).toHaveTextContent(
-      `Recorded source positions for this selection: 4 measured, 5 not analyzed (as printed in the source), 6 printed less-than.${S8_SUMMARY_TAIL}`,
+      'Selection: 15 recorded source positions (4 measured, 5 not analyzed, 6 printed less-than).',
     );
+    expect(within(view).getByTestId('matrix-map-coverage-source-summary-warnings')).toHaveTextContent(
+      'Printed less-than values are shown as printed, not as detection limits.',
+    );
+    openCoverageFilters(view);
     expect(within(view).getByText('Analyte column')).toBeInTheDocument();
     expect(within(view).queryByText('Analyte column or row')).toBeNull();
     // the facet group's accessible name is axis-neutral in both cases
@@ -145,6 +161,7 @@ describe('Coverage view: printed tokens and row-axis analytes', () => {
     renderPanel();
     select(['sample-a']);
     const view = await openCoverage();
+    openCoverageFilters(view);
     expect(within(view).getByText('Analyte column or row')).toBeInTheDocument();
     const list = within(within(view).getByRole('group', { name: 'Analytes' }));
     fireEvent.click(list.getByLabelText('Analyte Four'));
@@ -179,6 +196,11 @@ describe('Coverage view: printed tokens and row-axis analytes', () => {
     select(['sample-a']);
     const view = await openCoverage();
     expect(within(view).getByTestId('matrix-map-coverage-empty')).toBeInTheDocument();
+    // The empty result still states the coverage limit (no summary is shown without positions).
+    expect(within(view).getByTestId('matrix-map-coverage-empty-limit')).toHaveTextContent(
+      'Coverage may be incomplete; a missing result is not proof the analyte is absent.',
+    );
+    expect(within(view).getByTestId('matrix-map-coverage-empty-limit')).toBeVisible();
   });
 });
 
@@ -189,11 +211,24 @@ describe('Coverage view helpers', () => {
       .toBe('<0,50 ug/g (printed; meaning not established)');
   });
 
-  it('coverageTotal counts every kind; coverageSummaryText is unchanged when there are no printed tokens', () => {
+  it('coverageTotal counts every kind; coverageScopeText names printed tokens only when present', () => {
     expect(coverageTotal(counts4(1, 2, 3, 4))).toBe(10);
     expect(coverageTotal(counts4(0, 0, 0, 1))).toBe(1);
-    expect(coverageSummaryText(counts4(1, 2, 3, 0))).not.toContain('printed token');
-    expect(coverageSummaryText(counts4(1, 2, 3, 1))).toContain(', 1 printed token (meaning not established).');
+    expect(coverageScopeText(counts4(1, 2, 3, 0), 6, false)).not.toContain('printed token');
+    expect(coverageScopeText(counts4(1, 2, 3, 1), 7, false)).toContain(', 1 printed token (meaning not established)).');
+    // The filtered count is a separate statement, only while coverage filters are active.
+    expect(coverageScopeText(counts4(1, 2, 3, 0), 2, true)).toBe(
+      'Selection: 6 recorded source positions (1 measured, 2 not analyzed, 3 printed less-than). 2 match the current coverage filters.',
+    );
+  });
+
+  it('coverageWarnings: printed bounds and tokens stated by kind; incomplete coverage always; mixed restrictions', () => {
+    const text = (c: ReturnType<typeof counts4>, cue: string | null) => coverageWarnings(c, cue).map((w) => w.text);
+    expect(text(counts4(1, 0, 0, 0), '')).toEqual(['Coverage may be incomplete; a missing result is not proof the analyte is absent.']);
+    expect(text(counts4(0, 0, 2, 0), '')[0]).toBe('Printed less-than values are shown as printed, not as detection limits.');
+    expect(text(counts4(0, 0, 0, 2), '')[0]).toBe('Printed tokens are shown as printed; their meaning is not established.');
+    expect(text(counts4(0, 0, 1, 1), '')[0]).toContain('not as detection limits, and tokens have no established meaning');
+    expect(text(counts4(1, 0, 0, 0), null)).toContain('Release restrictions differ between sources; each affected record is marked in its Details column.');
   });
 
   it('analyteFacetHeading', () => {

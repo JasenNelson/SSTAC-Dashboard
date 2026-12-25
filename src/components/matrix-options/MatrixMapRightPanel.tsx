@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Maximize2, Minimize2, Search, X, ChevronDown, ChevronUp } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
 import { checkCurrentUserAdminStatus } from '@/lib/admin-utils';
@@ -52,6 +52,7 @@ import {
   sourceLabel,
   sourceReleaseOf,
   type SourceIndex,
+  type SummaryLine,
 } from './MatrixMapSourceSummary';
 import {
   censoringField,
@@ -126,7 +127,7 @@ async function fetchRowsWithRelease(
 }
 // Review-width order: Sample, Date, Substance, Result, Unit, Coordinates, then the row's Details
 // button. Medium and Source are columns only when they vary across ALL filtered rows (before
-// pagination); when uniform they are stated once in the notes and source summary instead (never
+// pagination); when uniform they are stated once in the source summary instead (never
 // inferred, never hidden when they differ). Detection limit, qualifier and censoring status are in
 // the row's details; the Result column already reads "<limit" only for a consistent non-detect.
 export function tableHeaders(showMedium: boolean, showSource = false): string[] {
@@ -218,6 +219,14 @@ export function MatrixMapRightPanel({
   const [viewMode, setViewMode] = useState<'measurements' | 'coverage'>('measurements');
 
   const selectedIdKey = selectedSampleIds.join('|');
+  // "Sources and notes" open state: kept across pages, filters and reloads. Any change of selection or
+  // view starts it collapsed again (reset during render when the key changes, so returning to an
+  // earlier selection or view never restores an old choice).
+  const summaryKey = `${selectedIdKey}::${viewMode}`;
+  const [summaryOpenState, setSummaryOpenState] = useState<{ key: string; open: boolean }>({ key: summaryKey, open: false });
+  if (summaryOpenState.key !== summaryKey) setSummaryOpenState({ key: summaryKey, open: false });
+  const summaryExpanded = summaryOpenState.key === summaryKey && summaryOpenState.open;
+  const setSummaryExpanded = (open: boolean) => setSummaryOpenState({ key: summaryKey, open });
   const selectedIdsForFetch = useMemo(
     () => (selectedIdKey ? selectedIdKey.split('|') : []),
     [selectedIdKey],
@@ -373,8 +382,8 @@ export function MatrixMapRightPanel({
   const locationOf = (row: MeasurementRow): SampleLocationState =>
     locationBySample.get(`${row.sample_id}|${row.coordinate_quality_tier ?? 'none'}`) ??
     resolveSampleLocation(locationLookup, row.sample_id, row.coordinate_quality_tier);
-  const notes = useMemo(
-    () => measurementNotes(filteredRows, displayedRowsRelease, sharedCue, locationBySample),
+  const summaryLines = useMemo(
+    () => measurementSummaryLines(filteredRows, displayedRowsRelease, sharedCue, locationBySample),
     [filteredRows, displayedRowsRelease, sharedCue, locationBySample],
   );
   // While the rows reload the open record is kept (shown as refreshing, never with old values).
@@ -454,7 +463,7 @@ export function MatrixMapRightPanel({
 
   return (
     <div className="h-full w-full min-w-0 flex flex-col">
-      <div className="flex items-start justify-between gap-3 border-b border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-900/50">
+      <div className="flex items-start justify-between gap-3 border-b border-slate-200 bg-slate-50 px-4 py-2 dark:border-slate-700 dark:bg-slate-900/50">
         <div>
           <p className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
             Map Selection
@@ -479,7 +488,9 @@ export function MatrixMapRightPanel({
         </button>
       </div>
 
-      <div id={WORKBENCH_BODY_ID} tabIndex={-1} role="group" aria-label="Measurement workbench" className="relative flex-1 min-h-0 overflow-hidden p-4 flex flex-col gap-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500">
+      {/* The body scrolls vertically only when its content cannot fit (narrow or zoomed windows), so
+          paging and every control stay reachable; the record details anchor is sticky at its top. */}
+      <div id={WORKBENCH_BODY_ID} tabIndex={-1} role="group" aria-label="Measurement workbench" className="relative flex-1 min-h-0 overflow-x-hidden overflow-y-auto p-3 flex flex-col gap-1.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500">
         {/* Record details: FIRST child so its sticky anchor stays at the body's visible top. */}
         {coverageMode && (
           <div ref={setCoverageDetailSlot} className="contents" data-testid="matrix-map-coverage-record-slot" />
@@ -487,6 +498,7 @@ export function MatrixMapRightPanel({
         {!coverageMode && selectedSampleIds.length > 0 && (
           <RecordDetailRegion
             scope="measurements"
+            gapCancel="-mb-1.5"
             open={recordOpen}
             title={openEntry ? measurementRecordTitle(openEntry.row) : 'Refreshing this record'}
             onClose={disclosure.close}
@@ -506,7 +518,9 @@ export function MatrixMapRightPanel({
           </RecordDetailRegion>
         )}
         {!coverageMode && (
-        <div className="shrink-0" inert={underDetails || undefined}>
+        <div className="shrink-0 space-y-1" inert={underDetails || undefined}>
+          {/* One toolbar row: the filters disclosure and (admin, with a selection) the CSV export; the
+              expanded filter panel opens below it at full width. */}
           <FilterControls
             filterState={filterState}
             onFilterState={setFilterState}
@@ -521,7 +535,32 @@ export function MatrixMapRightPanel({
             disabledMedia={disabledMedia}
             isExpanded={isFiltersExpanded}
             onToggleExpand={() => setIsFiltersExpanded(!isFiltersExpanded)}
+            trailing={isAdmin && selectedSampleIds.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => void exportMeasurementRows({
+                  selectedSampleIds,
+                  filters: filterState,
+                  setIsExporting,
+                  setExportError,
+                })}
+                disabled={filteredRows.length === 0 || isExporting}
+                className={cn(
+                  'shrink-0 rounded-md px-3 py-2 text-xs font-semibold',
+                  filteredRows.length === 0 || isExporting
+                    ? 'cursor-not-allowed bg-slate-100 text-slate-400 dark:bg-slate-800 dark:text-slate-500'
+                    : 'bg-slate-900 text-white hover:bg-slate-700 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white',
+                )}
+              >
+                {isExporting ? 'Exporting...' : 'Export current view as CSV'}
+              </button>
+            ) : null}
           />
+          {isAdmin && selectedSampleIds.length > 0 && exportError && (
+            <p className="text-xs text-red-600 dark:text-red-400">
+              {exportError}
+            </p>
+          )}
         </div>
         )}
 
@@ -538,7 +577,7 @@ export function MatrixMapRightPanel({
             </p>
           </div>
         ) : (
-          <div className="flex flex-1 min-h-0 flex-col gap-3">
+          <div className="flex flex-1 min-h-0 flex-col gap-1.5">
 
             {coverageSwitchVisible && (
               <div
@@ -575,6 +614,8 @@ export function MatrixMapRightPanel({
                 locationLookup={locationLookup}
                 onRecordOpenChange={setCoverageRecordOpen}
                 detailSlot={coverageDetailSlot}
+                summaryExpanded={summaryExpanded}
+                onSummaryExpandedChange={setSummaryExpanded}
               />
             )}
 
@@ -612,34 +653,6 @@ export function MatrixMapRightPanel({
               </div>
             )}
 
-            {isAdmin && !coverageMode && (
-              <div className="space-y-2" inert={underDetails || undefined}>
-                <button
-                  type="button"
-                  onClick={() => void exportMeasurementRows({
-                    selectedSampleIds,
-                    filters: filterState,
-                    setIsExporting,
-                    setExportError,
-                  })}
-                  disabled={filteredRows.length === 0 || isExporting}
-                  className={cn(
-                    'w-full rounded-md px-3 py-2 text-xs font-semibold',
-                    filteredRows.length === 0 || isExporting
-                      ? 'cursor-not-allowed bg-slate-100 text-slate-400 dark:bg-slate-800 dark:text-slate-500'
-                      : 'bg-slate-900 text-white hover:bg-slate-700 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white',
-                  )}
-                >
-                  {isExporting ? 'Exporting...' : 'Export current view as CSV'}
-                </button>
-                {exportError && (
-                  <p className="text-xs text-red-600 dark:text-red-400">
-                    {exportError}
-                  </p>
-                )}
-              </div>
-            )}
-
             {coverageMode ? null : isLoading ? (
               <div className="rounded-lg border border-slate-200 p-4 text-xs text-slate-500 dark:border-slate-700 dark:text-slate-400">
                 Loading measurements...
@@ -658,8 +671,11 @@ export function MatrixMapRightPanel({
                     scopeText={measurementScopeText(filteredRows.length, sharedMedium)}
                     items={Array.from(sourceIndex.values())}
                     release={displayedRowsRelease}
-                    notes={notes}
+                    warnings={summaryLines.warnings}
+                    notes={summaryLines.notes}
                     inert={underDetails}
+                    expanded={summaryExpanded}
+                    onExpandedChange={setSummaryExpanded}
                   />
                 )}
                 {/* The table and pager are inert while a record's details are open: rows painted under
@@ -671,7 +687,6 @@ export function MatrixMapRightPanel({
                   showMedium={sharedMedium === null}
                   showSource={showSourceColumn}
                   showRowCues={sharedCue === null}
-                  isFocused={isFocused}
                   openKey={disclosure.openKey}
                   onToggle={disclosure.toggle}
                   locationOf={locationOf}
@@ -705,6 +720,7 @@ function FilterControls({
   disabledMedia,
   isExpanded,
   onToggleExpand,
+  trailing = null,
 }: {
   filterState: MatrixMapFilterState;
   onFilterState: (patch: Partial<MatrixMapFilterState>) => void;
@@ -719,22 +735,27 @@ function FilterControls({
   disabledMedia: readonly MatrixMapMedium[];
   isExpanded: boolean;
   onToggleExpand: () => void;
+  /** Shown at the end of the toggle row (the admin CSV export); the panel below keeps the full width. */
+  trailing?: ReactNode;
 }) {
   const activeFilters =
     hasActiveMatrixMapFilters(filterState) || Boolean(filterState.surveyed_only);
 
   return (
     <div className="rounded-lg border border-slate-200 bg-slate-50 dark:border-slate-700 dark:bg-slate-900/30">
+      <div className="flex items-center gap-2 pr-1">
       <button
         type="button"
         aria-expanded={isExpanded}
         aria-controls="filter-controls-panel"
         onClick={onToggleExpand}
-        className="flex w-full items-center justify-between p-3 text-xs font-semibold uppercase tracking-wider text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200"
+        className="flex min-w-0 flex-1 items-center justify-between p-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200"
       >
         <span>Map & Data Filters {activeFilters && '(Active)'}</span>
-        {isExpanded ? <ChevronUp className="h-4 w-4" aria-hidden="true" /> : <ChevronDown className="h-4 w-4" aria-hidden="true" />}
+        {isExpanded ? <ChevronUp className="h-4 w-4 shrink-0" aria-hidden="true" /> : <ChevronDown className="h-4 w-4 shrink-0" aria-hidden="true" />}
       </button>
+      {trailing}
+      </div>
       <div
         id="filter-controls-panel"
         hidden={!isExpanded}
@@ -1081,10 +1102,11 @@ function ChipGroup<T extends string>({
   );
 }
 
+/** The scoped count line: filtered rows over ALL pages, and the medium when every row shares it. */
 export function measurementScopeText(filteredCount: number, sharedMedium: string | null): string {
-  const rowsText = `For the ${filteredCount} filtered measurement ${filteredCount === 1 ? 'row' : 'rows'} across all pages.`;
-  if (sharedMedium === null) return rowsText;
-  return `${rowsText} Medium: ${sharedMedium === '' ? 'not recorded' : sharedMedium} (same for every row).`;
+  const rowsText = `${filteredCount} filtered ${filteredCount === 1 ? 'row' : 'rows'} (all pages)`;
+  if (sharedMedium === null) return `${rowsText}.`;
+  return `${rowsText}; medium: ${sharedMedium === '' ? 'not recorded' : sharedMedium}.`;
 }
 
 interface PageEntry {
@@ -1106,37 +1128,41 @@ function plural(n: number, one: string, many: string): string {
   return `${n} ${n === 1 ? one : many}`;
 }
 
-/** Plain notes for "What to know about these results", over ALL filtered rows (before pagination). */
-export function measurementNotes(
+/**
+ * Summary lines over ALL filtered rows (before pagination). Warnings are always visible: restrictions
+ * that differ between rows, incomplete or inconsistent results, unavailable or conflicting locations
+ * (a pending or unreadable release state is the summary's own visible cue). Notes (shown when
+ * expanded) explain the rest. Every
+ * count comes from the same normalized rows and result formatter as the table, never from text.
+ */
+export function measurementSummaryLines(
   rows: readonly MeasurementRow[],
   release: RowsReleaseState,
   sharedCue: string | null,
   locationBySample: ReadonlyMap<string, SampleLocationState>,
-): string[] {
-  const notes: string[] = [];
-  if (rows.length === 0) return notes;
+): { warnings: SummaryLine[]; notes: SummaryLine[] } {
+  const warnings: SummaryLine[] = [];
+  const notes: SummaryLine[] = [];
+  if (rows.length === 0) return { warnings, notes };
+  // Pending and unknown are already stated once, visibly, by the summary's release cue; the
+  // explanation goes with the notes so the compact part never repeats it.
   if (release.status === 'pending') {
-    notes.push('Release state is still being checked; every row is marked until it is known.');
+    notes.push({ key: 'release-pending', text: 'Release state is still being checked; every row is marked until it is known.' });
   } else if (release.status === 'unknown') {
-    notes.push('Release state could not be read; every row is marked "Release state unknown".');
+    notes.push({ key: 'release-unknown', text: 'Release state could not be read; every row is marked "Release state unknown".' });
   } else if (sharedCue === null) {
-    notes.push('Release restrictions differ between rows; each affected row is marked in its Details column.');
-  } else if (sharedCue !== '') {
-    notes.push(`All ${plural(rows.length, 'row', 'rows')}: ${sharedCue}.`);
+    warnings.push({ key: 'release-mixed', text: 'Release restrictions differ between rows; each affected row is marked in its Details column.' });
   }
   const counts: Record<ResultDisplay['kind'], number> = {
     measured: 0, less_than: 0, limit_unavailable: 0, status_unknown: 0, check: 0,
   };
   for (const row of rows) counts[formatMeasurementResult(row).kind] += 1;
-  if (counts.less_than > 0) {
-    notes.push(`${plural(counts.less_than, 'result is', 'results are')} below the detection limit, shown as "<" and the limit.`);
-  }
   const flagged: string[] = [];
   if (counts.check > 0) flagged.push(`${counts.check} "Check result"`);
   if (counts.limit_unavailable > 0) flagged.push(`${counts.limit_unavailable} "Limit unavailable"`);
   if (counts.status_unknown > 0) flagged.push(`${counts.status_unknown} "Status unknown"`);
   if (flagged.length > 0) {
-    notes.push(`Incomplete or inconsistent results: ${flagged.join(', ')}. They are not shown as detections; open a row to see the values received.`);
+    warnings.push({ key: 'results', text: `Incomplete or inconsistent results: ${flagged.join(', ')}. They are not shown as detections; open a row to see the values received.` });
   }
   let unavailable = 0;
   let conflict = 0;
@@ -1145,9 +1171,15 @@ export function measurementNotes(
     if (loc?.state === 'unavailable') unavailable += 1;
     if (loc?.state === 'conflict') conflict += 1;
   }
-  if (unavailable > 0) notes.push(`Coordinates unavailable for ${plural(unavailable, 'row', 'rows')}; no location is guessed.`);
-  if (conflict > 0) notes.push(`Location conflict for ${plural(conflict, 'row', 'rows')}; no coordinates are shown for them.`);
-  return notes;
+  if (unavailable > 0) warnings.push({ key: 'loc-unavailable', text: `Coordinates unavailable for ${plural(unavailable, 'row', 'rows')}; no location is guessed.` });
+  if (conflict > 0) warnings.push({ key: 'loc-conflict', text: `Location conflict for ${plural(conflict, 'row', 'rows')}; no coordinates are shown for them.` });
+  if (counts.less_than > 0) {
+    notes.push({ key: 'less-than', text: `${plural(counts.less_than, 'result is', 'results are')} below the detection limit, shown as "<" and the limit.` });
+  }
+  if (sharedCue !== null && sharedCue !== '' && release.status === 'ok') {
+    notes.push({ key: 'release-all', text: `All ${plural(rows.length, 'row', 'rows')}: ${sharedCue}. Rows are not marked individually.` });
+  }
+  return { warnings, notes };
 }
 
 function ResultCell({ display }: { display: ResultDisplay }) {
@@ -1255,7 +1287,6 @@ function MeasurementTable({
   showMedium,
   showSource,
   showRowCues,
-  isFocused,
   openKey,
   onToggle,
   locationOf,
@@ -1264,9 +1295,8 @@ function MeasurementTable({
   sourceIndex: SourceIndex;
   showMedium: boolean;
   showSource: boolean;
-  /** False when every filtered row shares the same release statement (then stated once in the notes). */
+  /** False when every filtered row shares the same release statement (then stated once in the summary). */
   showRowCues: boolean;
-  isFocused: boolean;
   openKey: string | null;
   onToggle: (key: string) => void;
   locationOf: (row: MeasurementRow) => SampleLocationState;
@@ -1292,20 +1322,10 @@ function MeasurementTable({
       role="region"
       aria-label="Measurement rows"
       tabIndex={0}
-      className={cn(
-        'min-h-[200px] flex-1 overflow-auto rounded-lg border border-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:border-slate-700',
-        // NO print: reset here, deliberately. This cap looks like a print-clipping defect and is
-        // listed as one in docs/PRINT_CLIPPING_BACKLOG_2026_08_16.md, but adding
-        // `print:max-h-none print:overflow-visible` here is a NO-OP: this panel renders only
-        // under `case 'Interactive Map'` in MatrixDashboard.tsx, and that branch's tabpanel
-        // (MatrixDashboard.tsx, the isMapMode arm) carries `print:hidden` with no print reset of
-        // its own. The whole tab is removed from paper, so nothing inside it can clip on paper.
-        // A reset was added here and then removed once that was verified; it passed a unit test
-        // asserting the class string, which is exactly why a class-level assertion is not
-        // evidence about print. Making this table printable requires deciding whether the map
-        // tab should print at all -- a design question, not a defect fix.
-        isFocused ? 'max-h-[68vh]' : 'max-h-[42vh]',
-      )}
+      // The table fills the space left in the workbench (no fixed height cap). The whole map tab is
+      // print:hidden (MatrixDashboard.tsx), so nothing here prints; see
+      // docs/PRINT_CLIPPING_BACKLOG_2026_08_16.md for why no print reset belongs here.
+      className="min-h-[9rem] flex-1 overflow-auto rounded-lg border border-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:border-slate-700"
       style={{ scrollbarGutter: 'stable both-edges' }}
     >
       <table className="min-w-[640px] w-full text-left text-xs">
@@ -1344,10 +1364,10 @@ function MeasurementTable({
                   onToggle(key);
                 }}
               >
-                <td className="px-2 py-2 font-semibold text-slate-800 dark:text-slate-100">
+                <td className="px-2 py-1.5 font-semibold text-slate-800 dark:text-slate-100">
                   {row.sample_station_id}
                 </td>
-                <td className="whitespace-nowrap px-2 py-2 text-slate-600 dark:text-slate-300">
+                <td className="whitespace-nowrap px-2 py-1.5 text-slate-600 dark:text-slate-300">
                   {row.date_precision === 'undated' || row.event_date === null ? (
                     <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:bg-slate-800 dark:text-slate-400">
                       undated
@@ -1356,19 +1376,19 @@ function MeasurementTable({
                     row.event_date
                   )}
                 </td>
-                <td className="px-2 py-2 text-slate-600 dark:text-slate-300">{row.substance_display_name}</td>
-                <td className="whitespace-nowrap px-2 py-2 text-slate-600 dark:text-slate-300">
+                <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300">{row.substance_display_name}</td>
+                <td className="whitespace-nowrap px-2 py-1.5 text-slate-600 dark:text-slate-300">
                   <ResultCell display={display} />
                 </td>
-                <td className="whitespace-nowrap px-2 py-2 text-slate-600 dark:text-slate-300">{row.unit ?? ''}</td>
+                <td className="whitespace-nowrap px-2 py-1.5 text-slate-600 dark:text-slate-300">{row.unit ?? ''}</td>
                 {showMedium && (
-                  <td className="px-2 py-2 capitalize text-slate-600 dark:text-slate-300">{row.medium}</td>
+                  <td className="px-2 py-1.5 capitalize text-slate-600 dark:text-slate-300">{row.medium}</td>
                 )}
-                <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
+                <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300">
                   <LocationCell location={locationOf(row)} />
                 </td>
                 {showSource && (
-                  <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
+                  <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300">
                     <span className="inline-flex max-w-[12rem] items-start gap-1">
                       {source && <SourceOrdinalBadge ordinal={source.ordinal} label={sourceName} />}
                       <span className="truncate" aria-hidden={source ? true : undefined}>
@@ -1377,7 +1397,7 @@ function MeasurementTable({
                     </span>
                   </td>
                 )}
-                <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
+                <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300">
                   <span className="inline-flex flex-wrap items-center gap-1">
                     {/* Persistent row attribution: the compact source badge stays on every row; the
                         named Source column appears only when the rows have more than one source. */}

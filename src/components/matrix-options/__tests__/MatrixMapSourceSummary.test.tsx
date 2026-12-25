@@ -10,7 +10,7 @@ import { useMatrixMapFilterStore } from '@/stores/matrix-map/filterStore';
 import { useMatrixMapSelectionStore } from '@/stores/matrix-map/selectionStore';
 import { useMatrixMapMeasurementStore } from '@/stores/matrix-map/measurementStore';
 import { useMatrixMapReleaseControlStore } from '@/stores/matrix-map/releaseControlStore';
-import { MatrixMapRightPanel } from '../MatrixMapRightPanel';
+import { MatrixMapRightPanel, measurementScopeText, measurementSummaryLines } from '../MatrixMapRightPanel';
 import { MatrixMapStatsShell } from '../MatrixMapStatsShell';
 import {
   MatrixMapSourceSummary,
@@ -18,9 +18,13 @@ import {
   NO_SOURCE_LABEL,
   RELEASE_PENDING_LABEL,
   RELEASE_UNKNOWN_LABEL,
+  attributionWarnings,
   buildSourceIndex,
+  releaseCueGroups,
   sourceReleaseOf,
+  type SourceSummaryItem,
 } from '../MatrixMapSourceSummary';
+import type { RowsReleaseState } from '@/lib/matrix-map/s8-release';
 import { recordButtonId, recordRegionId } from '../MatrixMapRecordDetail';
 import { coverageSourceItems, COVERAGE_TITLE_NOT_ON_PAGE } from '../MatrixMapCoverageView';
 
@@ -183,15 +187,26 @@ describe('Measurements: once-per-source disclosure (admin view of a held S3 sour
     renderRight();
     const table = await screen.findByRole('table');
     const summary = screen.getByTestId('matrix-map-measurement-source-summary');
-    expect(within(summary).getByRole('heading', { name: 'What to know about these results' })).toBeInTheDocument();
+    // Collapsed first: the disclosure, the scoped count and each restriction once (every source has
+    // it, so no source is named) are visible; the per-source list is not.
+    const toggle = within(summary).getByRole('button', { name: 'Sources and notes (1)' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(within(summary).getByTestId('matrix-map-measurement-source-summary-scope')).toHaveTextContent('3 filtered rows (all pages); medium: sediment.');
+    expect(within(summary).getAllByTestId('matrix-map-summary-cue').map((c) => [c.textContent, c.getAttribute('data-scope')])).toEqual([
+      ['On hold', 'all'], ['Excluded from statistics', 'all'], ['Caveat applies', 'all'],
+    ]);
+    for (const cue of within(summary).getAllByTestId('matrix-map-summary-cue')) expect(cue).toBeVisible();
+    expect(within(summary).getByTestId('matrix-map-source-entry')).not.toBeVisible();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
     expect(within(summary).getAllByTestId('matrix-map-source-entry')).toHaveLength(1);
+    expect(within(summary).getByTestId('matrix-map-source-entry')).toBeVisible();
     // Each restriction is its own badge element (never read from concatenated text).
     expect(within(summary).getAllByTestId('matrix-map-source-badge').map((b) => b.textContent)).toEqual([
       'Release-controlled', 'On hold', 'Excluded from statistics', 'Caveat applies',
     ]);
-    expect(summary).toHaveTextContent('For the 3 filtered measurement rows across all pages. Medium: sediment (same for every row).');
-    // Uniform restriction: stated once in the notes, not repeated on rows.
-    expect(screen.getByTestId('matrix-map-measurement-source-summary-notes')).toHaveTextContent('All 3 rows: On hold; Excluded from statistics.');
+    // Uniform restriction: explained once in the notes, not repeated on rows.
+    expect(screen.getByTestId('matrix-map-measurement-source-summary-notes')).toHaveTextContent('All 3 rows: On hold; Excluded from statistics. Rows are not marked individually.');
     // Complete, unaltered caveat and the attribution under technical details, in a closed <details>.
     const details = within(summary).getByTestId('matrix-map-source-details') as HTMLDetailsElement;
     expect(details.open).toBe(false);
@@ -394,20 +409,228 @@ describe('Measurements: once-per-source disclosure (admin view of a held S3 sour
     renderRight();
     await screen.findByRole('table');
     const summary = () => screen.getByTestId('matrix-map-measurement-source-summary');
-    expect(summary()).toHaveTextContent('For the 160 filtered measurement rows across all pages.');
+    expect(summary()).toHaveTextContent('160 filtered rows (all pages)');
     expect(within(summary()).getAllByTestId('matrix-map-source-entry')).toHaveLength(2);
     fireEvent.click(screen.getByRole('button', { name: 'Next' }));
     expect(screen.getByText('Page 2 of 2')).toBeInTheDocument();
     // Page 2 holds rows of both sources; the summary is unchanged and the ordinals keep their meaning.
-    expect(summary()).toHaveTextContent('For the 160 filtered measurement rows across all pages.');
+    expect(summary()).toHaveTextContent('160 filtered rows (all pages)');
     expect(within(screen.getByRole('table')).getAllByText('Source 2: Other Title')).toHaveLength(10);
     act(() => {
       useMatrixMapFilterStore.getState().setFilterState({ substance_ids: ['33333333-3333-4333-8333-333333333333'] });
     });
-    await waitFor(() => expect(summary()).toHaveTextContent('For the 10 filtered measurement rows across all pages.'));
+    await waitFor(() => expect(summary()).toHaveTextContent('10 filtered rows (all pages)'));
     const entries = within(summary()).getAllByTestId('matrix-map-source-entry');
     expect(entries).toHaveLength(1);
     expect(entries[0]).toHaveTextContent('Other Title');
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Compact "Sources and notes" summary: collapsed by default, warnings and restrictions visible
+// ---------------------------------------------------------------------------------------------
+
+function item(ordinal: number, draId: string | null, over: Partial<SourceSummaryItem> = {}): SourceSummaryItem {
+  return {
+    key: draId ?? '__no_source__', ordinal, draId, title: `Synthetic Title ${ordinal}`, citation: 'Synthetic citation',
+    rowCount: 2, sampleCount: 1, medium: 'sediment', titles: [`Synthetic Title ${ordinal}`], citations: ['Synthetic citation'], ...over,
+  };
+}
+const dra = (id: string, over: Record<string, unknown> = {}) =>
+  ({ dra_id: id, statistics_mode: 'S3', release_caveat: 'Synthetic caveat', on_hold: true, ...over }) as never;
+const ok = (byDraId: Record<string, unknown>): RowsReleaseState => ({ status: 'ok', byDraId: byDraId as never });
+
+describe('compact summary: release statements once, per category', () => {
+  it('names the affected sources when they differ; says it once without names when every source has it', () => {
+    const items = [item(1, 'dra-open'), item(2, 'dra-held')];
+    expect(releaseCueGroups(items, ok({ 'dra-held': dra('dra-held') }))).toEqual([
+      { label: 'On hold', sources: [2] },
+      { label: 'Excluded from statistics', sources: [2] },
+      { label: 'Caveat applies', sources: [2] },
+    ]);
+    const both = { 'dra-open': dra('dra-open'), 'dra-held': dra('dra-held') };
+    expect(releaseCueGroups(items, ok(both)).map((g) => g.sources)).toEqual(['all', 'all', 'all']);
+  });
+
+  it('never infers a common caveat from identical hold and statistics statements', () => {
+    const items = [item(1, 'dra-a'), item(2, 'dra-b')];
+    const groups = releaseCueGroups(items, ok({ 'dra-a': dra('dra-a'), 'dra-b': dra('dra-b', { release_caveat: null }) }));
+    expect(groups).toEqual([
+      { label: 'On hold', sources: 'all' },
+      { label: 'Excluded from statistics', sources: 'all' },
+      { label: 'Caveat applies', sources: [1] },
+    ]);
+  });
+
+  it('controlled without hold or exclusion reads Release-controlled; hold and S3 are independent', () => {
+    const items = [item(1, 'dra-c'), item(2, 'dra-h'), item(3, 'dra-s')];
+    const groups = releaseCueGroups(items, ok({
+      'dra-c': dra('dra-c', { on_hold: false, statistics_mode: 'S1', release_caveat: null }),
+      'dra-h': dra('dra-h', { statistics_mode: 'S1', release_caveat: null }),
+      'dra-s': dra('dra-s', { on_hold: false, release_caveat: '   ' }),
+    }));
+    expect(groups).toEqual([
+      { label: 'Release-controlled', sources: [1] },
+      { label: 'On hold', sources: [2] },
+      { label: 'Excluded from statistics', sources: [3] },
+    ]);
+  });
+
+  it('pending and unknown apply to every row; ordinary data has no release statement at all', () => {
+    const items = [item(1, 'dra-a'), item(2, null)];
+    expect(releaseCueGroups(items, { status: 'pending' })).toEqual([{ label: RELEASE_PENDING_LABEL, sources: 'all' }]);
+    expect(releaseCueGroups(items, { status: 'unknown' })).toEqual([{ label: RELEASE_UNKNOWN_LABEL, sources: 'all' }]);
+    expect(releaseCueGroups(items, ok({}))).toEqual([]);
+    expect(releaseCueGroups(items, { status: 'baseline' })).toEqual([]);
+  });
+});
+
+describe('compact summary: attribution warnings', () => {
+  it('missing source, missing title or citation and differing metadata are each stated, with the affected sources', () => {
+    const lines = attributionWarnings([
+      item(1, 'dra-a', { titles: ['A', 'B'] }),
+      item(2, 'dra-b', { title: null, titles: [null] }),
+      item(3, null, { rowCount: 3, title: null, titles: [null], citation: null, citations: [null] }),
+      item(4, 'dra-d', { citation: null, citations: [''] }),
+    ], 'measurements').map((l) => l.text);
+    expect(lines).toEqual([
+      'Source not recorded for 3 rows.',
+      'Title blank or not provided: Source 2.',
+      'Citation blank or not provided: Source 4.',
+      'Differing or partly missing titles or citations received: Source 1.',
+    ]);
+  });
+
+  it('coverage: a title only off the current page, or the absent citation, is not reported as missing', () => {
+    const lines = attributionWarnings([
+      item(1, 'dra-a', { title: null, titles: [], titleNote: COVERAGE_TITLE_NOT_ON_PAGE, recordCount: 4, citation: null, citations: [] }),
+      item(2, null, { title: null, titles: [], recordCount: 2 }),
+    ], 'coverage').map((l) => l.text);
+    expect(lines).toEqual(['Source not recorded for 2 recorded positions.']);
+  });
+});
+
+describe('Measurements summary lines: warnings always visible, explanations when expanded', () => {
+  const row = (over: Record<string, unknown> = {}) => ({
+    sample_id: 'sample-a', coordinate_quality_tier: 'medium', value: 5, unit: 'mg/kg', qualifier: null,
+    detection_limit: null, censored: false, source_dra_id: 'dra-held', ...over,
+  }) as never;
+  const located = new Map([['sample-a|medium', { state: 'located', point: { lat: 1, lon: 2, tier: 'medium' }, onMap: true }]]) as never;
+  const keys = (lines: { key: string }[]) => lines.map((l) => l.key);
+
+  it('mixed release states are a warning; pending, unknown (shown by the cue) and uniform statements are explanations', () => {
+    expect(keys(measurementSummaryLines([row()], { status: 'pending' }, null, located).warnings)).toEqual([]);
+    expect(keys(measurementSummaryLines([row()], { status: 'pending' }, null, located).notes)).toEqual(['release-pending']);
+    expect(keys(measurementSummaryLines([row()], { status: 'unknown' }, null, located).notes)).toEqual(['release-unknown']);
+    expect(keys(measurementSummaryLines([row()], ok({}), null, located).warnings)).toEqual(['release-mixed']);
+    const uniform = measurementSummaryLines([row()], ok({ 'dra-held': dra('dra-held') }), 'On hold; Excluded from statistics', located);
+    expect(uniform.warnings).toEqual([]);
+    expect(uniform.notes.map((n) => n.text)).toEqual(['All 1 row: On hold; Excluded from statistics. Rows are not marked individually.']);
+  });
+
+  it('incomplete results and location problems are warnings; consistent non-detects are an explanation', () => {
+    const lines = measurementSummaryLines(
+      [row({ censored: true, qualifier: '<', detection_limit: 0.05, value: 0.05 }), row({ censored: null }), row({ sample_id: 'sample-off' })],
+      ok({}), '', located,
+    );
+    expect(keys(lines.warnings)).toEqual(['results']);
+    expect(lines.warnings[0].text).toContain('1 "Status unknown"');
+    expect(lines.notes.map((n) => n.text)).toEqual(['1 result is below the detection limit, shown as "<" and the limit.']);
+  });
+
+  it('scope line: filtered rows over all pages, and the medium only when every row shares it', () => {
+    expect(measurementScopeText(1, null)).toBe('1 filtered row (all pages).');
+    expect(measurementScopeText(168, 'sediment')).toBe('168 filtered rows (all pages); medium: sediment.');
+    expect(measurementScopeText(2, '')).toBe('2 filtered rows (all pages); medium: not recorded.');
+  });
+});
+
+describe('compact summary component', () => {
+  it('starts collapsed: toggle names the hidden region; warnings and cues visible; notes and sources hidden', () => {
+    render(
+      <MatrixMapSourceSummary
+        scope="measurements" testId="cs" heading="Sources in this view" scopeText="2 filtered rows (all pages)."
+        items={[item(1, 'dra-open'), item(2, 'dra-held')]} release={ok({ 'dra-held': dra('dra-held') })}
+        warnings={[{ key: 'w', text: 'Synthetic warning line.' }]} notes={[{ key: 'n', text: 'Synthetic note line.' }]}
+      />,
+    );
+    const toggle = screen.getByRole('button', { name: 'Sources and notes (2)' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    const region = document.getElementById(toggle.getAttribute('aria-controls')!)!;
+    expect(region).toHaveAttribute('hidden');
+    expect(screen.getByText('Synthetic warning line.')).toBeVisible();
+    expect(screen.getByText('Synthetic note line.')).not.toBeVisible();
+    expect(screen.getAllByTestId('matrix-map-summary-cue').map((c) => c.textContent)).toEqual([
+      'On hold: Source 2', 'Excluded from statistics: Source 2', 'Caveat applies: Source 2',
+    ]);
+    expect(screen.getAllByTestId('matrix-map-source-entry')[0]).not.toBeVisible();
+    // The heading names the disclosure for screen-reader navigation.
+    expect(screen.getByRole('heading', { name: 'Sources and notes (2)' })).toBeInTheDocument();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(region).not.toHaveAttribute('hidden');
+    expect(screen.getByText('Synthetic note line.')).toBeVisible();
+    expect(screen.getAllByTestId('matrix-map-source-entry')).toHaveLength(2);
+    for (const entry of screen.getAllByTestId('matrix-map-source-entry')) expect(entry).toBeVisible();
+    fireEvent.click(toggle);
+    expect(region).toHaveAttribute('hidden');
+  });
+
+  it('member view (nothing release-controlled): no release statement or vocabulary in the compact part', () => {
+    render(
+      <MatrixMapSourceSummary
+        scope="measurements" testId="mem" heading="Sources in this view" scopeText="2 filtered rows (all pages)."
+        items={[item(1, 'dra-open')]} release={ok({})}
+      />,
+    );
+    expect(screen.queryAllByTestId('matrix-map-summary-cue')).toHaveLength(0);
+    expect(screen.queryByTestId('mem-warnings')).toBeNull();
+    expect(screen.getByTestId('mem').textContent).not.toMatch(/on hold|excluded from statistics|release|caveat/i);
+  });
+
+  it('controlled: the open state follows the expanded prop and reports changes', () => {
+    const onChange = vi.fn();
+    const { rerender } = render(
+      <MatrixMapSourceSummary scope="coverage" testId="ctl" heading="Sources in this view" scopeText="s"
+        items={[item(1, 'dra-a')]} release={ok({})} expanded={false} onExpandedChange={onChange} />,
+    );
+    fireEvent.click(screen.getByTestId('ctl-toggle'));
+    expect(onChange).toHaveBeenCalledWith(true);
+    expect(screen.getByTestId('ctl-toggle')).toHaveAttribute('aria-expanded', 'false');
+    rerender(
+      <MatrixMapSourceSummary scope="coverage" testId="ctl" heading="Sources in this view" scopeText="s"
+        items={[item(1, 'dra-a')]} release={ok({})} expanded onExpandedChange={onChange} />,
+    );
+    expect(screen.getByTestId('ctl-toggle')).toHaveAttribute('aria-expanded', 'true');
+  });
+});
+
+describe('panel: the summary open state', () => {
+  beforeEach(() => {
+    rpcMock.mockReset();
+    resetStores();
+  });
+
+  it('starts collapsed, keeps the reader choice across pages, and starts collapsed again on any new selection', async () => {
+    answerWithRelease(Array.from({ length: 150 }, (_, i) => wireRow({ value: i + 1 })), [HELD_S3]);
+    renderRight();
+    await screen.findByRole('table');
+    const toggle = () => screen.getByTestId('matrix-map-measurement-source-summary-toggle');
+    expect(toggle()).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(toggle());
+    expect(toggle()).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    expect(screen.getByText('Page 2 of 2')).toBeInTheDocument();
+    expect(toggle()).toHaveAttribute('aria-expanded', 'true');
+    // A filter change keeps it too (same selection and view).
+    act(() => { useMatrixMapFilterStore.getState().setFilterState({ qa: 'detected' }); });
+    await waitFor(() => expect(toggle()).toHaveAttribute('aria-expanded', 'true'));
+    act(() => { useMatrixMapFilterStore.getState().resetFilters(); });
+    // New selection: collapsed. Back to the earlier selection: collapsed again (no old choice restored).
+    act(() => { useMatrixMapSelectionStore.setState({ selectedSampleIds: ['sample-a'] }); });
+    await waitFor(() => expect(toggle()).toHaveAttribute('aria-expanded', 'false'));
+    act(() => { useMatrixMapSelectionStore.setState({ selectedSampleIds: ['sample-a', 'sample-b'] }); });
+    await waitFor(() => expect(toggle()).toHaveAttribute('aria-expanded', 'false'));
   });
 });
 

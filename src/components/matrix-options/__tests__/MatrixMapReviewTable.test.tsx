@@ -578,7 +578,7 @@ describe('Workbench table and record details', () => {
     expect(summary.textContent).not.toContain('On hold');
   });
 
-  it('notes summarize incomplete results and unavailable coordinates over all filtered rows', async () => {
+  it('warnings (always visible) summarize incomplete results and unavailable coordinates over all filtered rows', async () => {
     answer([
       wireRow({ measurement_id: 'm-1', censored: null }),
       wireRow({ measurement_id: 'm-2', censored: true, qualifier: '<', detection_limit: null }),
@@ -586,9 +586,12 @@ describe('Workbench table and record details', () => {
     ]);
     renderPanel();
     await screen.findByRole('table');
-    const notes = screen.getByTestId('matrix-map-measurement-source-summary-notes');
-    expect(notes).toHaveTextContent('1 "Limit unavailable", 1 "Status unknown"');
-    expect(notes).toHaveTextContent('Coordinates unavailable for 1 row');
+    const warnings = screen.getByTestId('matrix-map-measurement-source-summary-warnings');
+    expect(warnings).toBeVisible();
+    expect(warnings).toHaveTextContent('1 "Limit unavailable", 1 "Status unknown"');
+    expect(warnings).toHaveTextContent('Coordinates unavailable for 1 row');
+    // Visible while the summary is collapsed.
+    expect(screen.getByTestId('matrix-map-measurement-source-summary-toggle')).toHaveAttribute('aria-expanded', 'false');
     const cells = within(screen.getByRole('table')).getAllByTestId('matrix-map-row-location');
     expect(cells.map((c) => c.getAttribute('data-location-state'))).toEqual(['located', 'located', 'unavailable']);
   });

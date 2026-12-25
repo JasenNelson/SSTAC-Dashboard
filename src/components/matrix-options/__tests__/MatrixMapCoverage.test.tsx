@@ -13,7 +13,7 @@ import { useMatrixMapCoverageStore } from '@/stores/matrix-map/coverageStore';
 import { MatrixMapRightPanel } from '../MatrixMapRightPanel';
 import { MatrixMapStatsShell } from '../MatrixMapStatsShell';
 import { MatrixMapSelectionStats } from '../MatrixMapSelectionStats';
-import { printedStoredText } from '../MatrixMapCoverageView';
+import { COVERAGE_EXPORT_CAP_TEXT, COVERAGE_EXPORT_NOTE, printedStoredText } from '../MatrixMapCoverageView';
 import { normalizeSourcePositionRow } from '@/lib/matrix-map/coverage';
 import {
   TABLE_A, counts, lessThanPosition, naPosition, wirePayload, wirePosition,
@@ -83,6 +83,12 @@ async function openCoverage() {
   const button = await screen.findByRole('button', { name: 'Coverage' });
   fireEvent.click(button);
   return screen.findByTestId('matrix-map-coverage-view');
+}
+
+/** Coverage filters start collapsed (one toolbar row); open them before using a chip or facet. */
+function openCoverageFilters(view: HTMLElement) {
+  const toggle = within(view).getByTestId('matrix-map-coverage-filters-toggle');
+  if (toggle.getAttribute('aria-expanded') !== 'true') fireEvent.click(toggle);
 }
 
 describe('N1 coverage in the right panel', () => {
@@ -173,8 +179,15 @@ describe('N1 coverage in the right panel', () => {
     renderPanel();
     select(['sample-a']);
     const view = await openCoverage();
+    // Unfiltered selection totals by kind (filters inactive here, so no filtered-match statement).
     expect(within(view).getByTestId('matrix-map-coverage-summary')).toHaveTextContent(
-      'Recorded source positions for this selection: 4 measured, 5 not analyzed (as printed in the source), 6 printed less-than. Only sources whose table positions were recorded appear here; for other sources a missing analyte is unknown. Source positions not yet loaded (pending or deferred) are not shown.',
+      'Selection: 15 recorded source positions (4 measured, 5 not analyzed, 6 printed less-than).',
+    );
+    expect(within(view).getByTestId('matrix-map-coverage-source-summary-warnings')).toHaveTextContent(
+      'Coverage may be incomplete; a missing result is not proof the analyte is absent.',
+    );
+    expect(within(view).getByTestId('matrix-map-coverage-source-summary-notes')).toHaveTextContent(
+      'Only sources whose table positions were recorded appear here; for other sources a missing analyte is unknown. Source positions not yet loaded (pending or deferred) are not shown.',
     );
     expect(within(view).getByTestId('matrix-map-coverage-per-dra')).toBeInTheDocument();
     // A source whose title is not on the current page is labelled as such, never by its internal id.
@@ -452,9 +465,13 @@ describe('N1 coverage in the right panel', () => {
     expect(screen.getByRole('button', { name: 'Export coverage CSV' })).toBeInTheDocument();
 
     const sharedBefore = JSON.stringify(useMatrixMapFilterStore.getState().filterState);
+    openCoverageFilters(view);
     fireEvent.click(within(view).getByRole('button', { name: 'Not analyzed' }));
     await waitFor(() => expect(coverageCalls.at(-1)).toMatchObject({ p_kinds: ['NOT_ANALYZED'], p_offset: 0 }));
     const refreshed = await screen.findByTestId('matrix-map-coverage-view');
+    // The filters stay open across the reload, with the active filter named on the toggle.
+    expect(within(refreshed).getByTestId('matrix-map-coverage-filters-toggle')).toHaveAttribute('aria-expanded', 'true');
+    expect(within(refreshed).getByTestId('matrix-map-coverage-filters-active')).toHaveTextContent('(Active: Not analyzed)');
     fireEvent.click(within(refreshed).getByRole('checkbox', { name: /Analyte One/ }));
     await waitFor(() => expect(coverageCalls.at(-1)).toMatchObject({ p_columns: [`${TABLE_A}|s8:col:3`] }));
     expect(JSON.stringify(useMatrixMapFilterStore.getState().filterState)).toBe(sharedBefore);
@@ -473,12 +490,75 @@ describe('N1 coverage in the right panel', () => {
     renderPanel();
     select(['sample-a']);
     const view = await openCoverage();
+    openCoverageFilters(view);
     const boxes = within(view).getAllByRole('checkbox');
     expect(boxes).toHaveLength(2);
     const list = within(within(view).getByRole('group', { name: 'Analytes' }));
     expect(list.getByText('Analyte One [bound records: Analyte One (catalog)]')).toBeInTheDocument();
     expect(list.getByText('Analyte Two')).toBeInTheDocument();
     expect(within(view).queryByRole('listbox')).toBeNull();
+  });
+
+  it('Sources and notes: the reader choice survives a Coverage page reload; a view switch starts it collapsed', async () => {
+    coverageReply = () => ({ data: wirePayload({ filtered_total: 250 }), error: null });
+    renderPanel();
+    select(['sample-a']);
+    const view = await openCoverage();
+    const toggle = () => screen.getByTestId('matrix-map-coverage-source-summary-toggle');
+    expect(toggle()).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(toggle());
+    fireEvent.click(within(view).getByRole('button', { name: 'Next' }));
+    await waitFor(() => expect(within(screen.getByTestId('matrix-map-coverage-view')).getByTestId('matrix-map-coverage-page')).toHaveTextContent('Page 2 of 3'));
+    expect(toggle()).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.click(screen.getByRole('button', { name: 'Measurements' }));
+    expect(await screen.findByTestId('matrix-map-measurement-source-summary-toggle')).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(screen.getByRole('button', { name: 'Coverage' }));
+    await waitFor(() => expect(toggle()).toHaveAttribute('aria-expanded', 'false'));
+  });
+
+  it('Measurements admin export sits on the filters row; its error stays visible under that row', async () => {
+    mockAdmin = true;
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 500 }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      renderPanel();
+      select(['sample-a']);
+      const button = await screen.findByRole('button', { name: 'Export current view as CSV' });
+      const filters = screen.getByRole('button', { name: /Map & Data Filters/ });
+      // Same toggle row as the filters disclosure; the filter panel itself is outside that row.
+      expect(button.parentElement).toBe(filters.parentElement);
+      expect(button.parentElement!.contains(document.getElementById('filter-controls-panel'))).toBe(false);
+      await waitFor(() => expect(button).toBeEnabled());
+      fireEvent.click(button);
+      await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+      const error = await screen.findByText(/export failed/i);
+      expect(error).toBeVisible();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('admin export sits on the filters row: the export note is its description; the cap stays visible', async () => {
+    mockAdmin = true;
+    renderPanel();
+    select(Array.from({ length: 1001 }, (_, i) => `sample-${i}`));
+    const view = await openCoverage();
+    const button = await within(view).findByRole('button', { name: 'Export coverage CSV' });
+    expect(button).toBeDisabled();
+    expect(within(view).getByTestId('matrix-map-coverage-export-cap')).toHaveTextContent(COVERAGE_EXPORT_CAP_TEXT);
+    expect(within(view).getByTestId('matrix-map-coverage-export-cap')).toBeVisible();
+    // Same toggle row as the coverage filters disclosure; the filter panel is outside that row.
+    const toggle = within(view).getByTestId('matrix-map-coverage-filters-toggle');
+    expect(button.parentElement).toBe(toggle.parentElement);
+    expect(button.parentElement!.contains(document.getElementById(toggle.getAttribute('aria-controls')!))).toBe(false);
+    // The export note is always the button's description, and is listed under Sources and notes.
+    const description = document.getElementById(button.getAttribute('aria-describedby')!)!;
+    expect(description).toHaveTextContent(COVERAGE_EXPORT_NOTE);
+    const listed = within(view).getByTestId('matrix-map-coverage-export-note');
+    expect(listed).not.toBeVisible();
+    fireEvent.click(screen.getByTestId('matrix-map-coverage-source-summary-toggle'));
+    expect(listed).toBeVisible();
+    expect(listed).toHaveTextContent(COVERAGE_EXPORT_NOTE);
   });
 
   it('pager follows filtered_total (100 per page) and requests the right offset', async () => {
