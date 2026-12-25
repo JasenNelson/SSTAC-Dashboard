@@ -3,6 +3,7 @@
 import React, {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -78,6 +79,12 @@ import { MatrixMapRightPanel } from './matrix-options/MatrixMapRightPanel';
 import { MatrixMapMobileFallback } from './matrix-options/MatrixMapMobileFallback';
 import { useOptionalAuthIdentity, useOptionalAuthUserId } from '@/contexts/AuthContext';
 import { useS8ReleaseData } from './matrix-options/useS8ReleaseData';
+import {
+  EMPTY_LOCATION_ACCUMULATOR,
+  accumulateLocations,
+  buildSampleLocationLookup,
+  withCurrentMapData,
+} from './matrix-options/sampleLocation';
 import { useUserSwitchGuard } from './matrix-options/useUserSwitchGuard';
 import { UserSwitchedNotice } from './matrix-options/UserSwitchedNotice';
 import { useMatrixMapReleaseControlStore } from '@/stores/matrix-map/releaseControlStore';
@@ -304,13 +311,21 @@ export default function MatrixDashboard({
   const [latestSnapshotVersion, setLatestSnapshotVersion] = useState<string | null>(
     initialMapData.data_snapshot_version ?? null,
   );
+  // Workbench location lookup (display only): every sample payload delivered to this page, bound to
+  // ONE data snapshot, with duplicate / conflicting locations recorded before the lossy union below
+  // de-duplicates by id. A new snapshot starts it over (see sampleLocation.ts).
+  const [locationAcc, setLocationAcc] = useState(() =>
+    accumulateLocations(EMPTY_LOCATION_ACCUMULATOR, initialMapData),
+  );
   // Re-seed on a genuine server refresh (router.refresh delivers a new prop).
   useEffect(() => {
     setKnownSamples(initialMapData.visible_samples);
     setLatestSnapshotVersion(initialMapData.data_snapshot_version ?? null);
+    setLocationAcc(accumulateLocations(EMPTY_LOCATION_ACCUMULATOR, initialMapData));
   }, [initialMapData]);
   const handleViewportData = useCallback((data: MatrixMapData) => {
     if (data.data_snapshot_version) setLatestSnapshotVersion(data.data_snapshot_version);
+    setLocationAcc((prev) => accumulateLocations(prev, data));
     setKnownSamples((prev) => {
       const byId = new Map(prev.map((s) => [s.id, s]));
       for (const s of data.visible_samples) byId.set(s.id, s);
@@ -556,6 +571,28 @@ export default function MatrixDashboard({
   const authIdentity = useOptionalAuthIdentity();
   const userSwitched = useUserSwitchGuard(servedUserId, authIdentity);
   const unlocatedSamples = useS8ReleaseData(isMapMode, latestSnapshotVersion);
+  // The map remounts with the Database tab and reseeds from the server payload without a viewport
+  // callback: what it currently holds is that payload again (Show on map is offered only for it).
+  useEffect(() => {
+    // Also on a return from the mobile fallback (the map unmounts there too).
+    if (isMapMode && !isMobile) setLocationAcc((prev) => withCurrentMapData(prev, initialMapData));
+  }, [initialMapData, isMapMode, isMobile]);
+  // Unlocated samples count as confirmed only when loaded for THIS user against the same snapshot.
+  const s8LoadedForUserId = useMatrixMapReleaseControlStore((s) => s.loadedForUserId);
+  const s8LoadStatus = useMatrixMapReleaseControlStore((s) => s.status);
+  const s8UnlocatedStatus = useMatrixMapReleaseControlStore((s) => s.unlocatedStatus);
+  const s8LoadSnapshot = useMatrixMapReleaseControlStore((s) => s.loadSnapshot);
+  const sampleLocationLookup = useMemo(() => {
+    if (userSwitched || authUserId === null) return null;
+    const unlocatedConfirmed =
+      s8LoadedForUserId === authUserId && s8LoadStatus === 'ready' && s8UnlocatedStatus === 'ok'
+        ? { ids: unlocatedSamples.map((sample) => sample.id), confirmedForSnapshot: s8LoadSnapshot }
+        : null;
+    return buildSampleLocationLookup(locationAcc, latestSnapshotVersion, unlocatedConfirmed);
+  }, [
+    authUserId, latestSnapshotVersion, locationAcc, s8LoadSnapshot, s8LoadStatus,
+    s8LoadedForUserId, s8UnlocatedStatus, unlocatedSamples, userSwitched,
+  ]);
   const isCalculatorMode = activeTopTab === 'Calculator';
   const hideSidebarOnPrint = isToolMode;
   const handleRefreshMapData = useCallback(() => {
@@ -1587,6 +1624,7 @@ export default function MatrixDashboard({
                   substanceKey={substanceKey}
                   isFocused={matrixMapWorkbenchFocused}
                   onToggleFocus={() => setMatrixMapWorkbenchFocused((current) => !current)}
+                  locationLookup={sampleLocationLookup}
                 />
               </div>
             </div>

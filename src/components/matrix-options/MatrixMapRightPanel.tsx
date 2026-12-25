@@ -1,6 +1,6 @@
 'use client';
 
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Maximize2, Minimize2, Search, X, ChevronDown, ChevronUp } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
 import { checkCurrentUserAdminStatus } from '@/lib/admin-utils';
@@ -25,10 +25,8 @@ import type {
   Classification,
   CoordinateQualityTier,
   MatrixMapData,
-  ReleaseControlledDra,
 } from '@/app/(dashboard)/matrix-map/types';
 import { filterMeasurementRows as filterMeasurementRowsLib } from '@/lib/matrix-map/filter-measurements';
-import { COORD_TIER_CAPTION, COORD_TIER_LABEL } from '@/lib/matrix-map/coordinate-provenance';
 import {
   buildReleaseControlMap,
   isRpcMissingError,
@@ -41,19 +39,45 @@ import { MatrixMapCoverageView } from './MatrixMapCoverageView';
 import { useCoverageSync } from './useCoverageSync';
 import {
   MatrixMapSourceSummary,
+  ReleaseBadges,
+  RowCue,
+  SourceDetailsBody,
   SourceOrdinalBadge,
   buildSourceIndex,
-  RowCaveatDetail,
-  hasCaveat,
-  rowCaveatDetailId,
-  rowReleaseCue,
+  releaseVocabularyApplies,
+  rowCueText,
+  sharedRowCue,
+  sourceDescriptor,
   sourceKeyOf,
   sourceLabel,
+  sourceReleaseOf,
   type SourceIndex,
 } from './MatrixMapSourceSummary';
+import {
+  censoringField,
+  formatMeasurementResult,
+  type ResultDisplay,
+} from './measurementResult';
+import {
+  locationCellText,
+  resolveSampleLocation,
+  type SampleLocationLookup,
+  type SampleLocationState,
+} from './sampleLocation';
+import {
+  DetailSection,
+  FieldList,
+  WORKBENCH_BODY_ID,
+  LocationDetail,
+  RecordDetailRegion,
+  isPassiveRowClick,
+  recordButtonId,
+  recordRegionId,
+  uniqueRowKeys,
+  useRecordDisclosure,
+} from './MatrixMapRecordDetail';
 
 const PAGE_SIZE = 100;
-const EMPTY_RELEASE_MAP: Record<string, ReleaseControlledDra> = {};
 const PENDING_ROWS_RELEASE: RowsReleaseState = { status: 'pending' };
 
 type MatrixMapRpcClient = { schema: (name: string) => { rpc: (fn: string, args?: Record<string, unknown>) => PromiseLike<{ data: unknown; error: unknown }> } };
@@ -100,23 +124,26 @@ async function fetchRowsWithRelease(
   }
   return { data: payload.rows, error: null, rowsRelease: { status: 'ok', byDraId: buildReleaseControlMap(dras) } };
 }
-// Review-width order: sample, date, substance, result, unit, qualifier and detect status first.
-// Medium is a column only when it varies across the filtered rows; when it is uniform it is stated
-// once in the source summary instead (never inferred, never hidden when it differs).
-const TABLE_HEADERS_BEFORE_MEDIUM = [
-  'Sample',
-  'Date',
-  'Substance',
-  'Value',
-  'Unit',
-  'DL Flag',
-  'Censoring',
-] as const;
-const TABLE_HEADERS_AFTER_MEDIUM = ['Coord Quality', 'Source DRA', 'Release notes'] as const;
-
-function tableHeaders(showMedium: boolean): string[] {
-  return [...TABLE_HEADERS_BEFORE_MEDIUM, ...(showMedium ? ['Medium'] : []), ...TABLE_HEADERS_AFTER_MEDIUM];
+// Review-width order: Sample, Date, Substance, Result, Unit, Coordinates, then the row's Details
+// button. Medium and Source are columns only when they vary across ALL filtered rows (before
+// pagination); when uniform they are stated once in the notes and source summary instead (never
+// inferred, never hidden when they differ). Detection limit, qualifier and censoring status are in
+// the row's details; the Result column already reads "<limit" only for a consistent non-detect.
+export function tableHeaders(showMedium: boolean, showSource = false): string[] {
+  return [
+    'Sample',
+    'Date',
+    'Substance',
+    'Result',
+    'Unit',
+    ...(showMedium ? ['Medium'] : []),
+    'Coordinates',
+    ...(showSource ? ['Source'] : []),
+    'Details',
+  ];
 }
+
+const MEASUREMENT_TABLE_REGION_ID = 'matrix-map-measurement-table-region';
 
 /**
  * Release state for the rows on screen: the map read WITH the rows, and 'pending' while the
@@ -140,6 +167,11 @@ interface MatrixMapRightPanelProps {
   substanceKey: string;
   isFocused: boolean;
   onToggleFocus: () => void;
+  /**
+   * Locations of the samples already delivered to this user for the current data snapshot (see
+   * sampleLocation.ts). Null or absent: every coordinate reads "Location unavailable" (fail closed).
+   */
+  locationLookup?: SampleLocationLookup | null;
 }
 
 type MeasurementRow = MatrixMapMeasurementRow;
@@ -155,6 +187,7 @@ export function MatrixMapRightPanel({
   substanceKey,
   isFocused,
   onToggleFocus,
+  locationLookup = null,
 }: MatrixMapRightPanelProps) {
   const selectedSampleIds = useMatrixMapSelectionStore((s) => s.selectedSampleIds);
   const requestPanToSample = useMatrixMapSelectionStore((s) => s.requestPanToSample);
@@ -180,7 +213,6 @@ export function MatrixMapRightPanel({
   const [exportError, setExportError] = useState<string | null>(null);
   const [substanceSearch, setSubstanceSearch] = useState('');
   const [isSubstancePickerOpen, setIsSubstancePickerOpen] = useState(false);
-  const [activeRowKey, setActiveRowKey] = useState<string | null>(null);
   const [isFiltersExpanded, setIsFiltersExpanded] = useState(false);
   // N1: Measurements / Coverage switch. Coverage is a separate view of source positions.
   const [viewMode, setViewMode] = useState<'measurements' | 'coverage'>('measurements');
@@ -313,7 +345,54 @@ export function MatrixMapRightPanel({
 
   const pageCount = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
   const currentPage = Math.min(page, pageCount);
-  const pageRows = filteredRows.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
+  const pageStart = (currentPage - 1) * PAGE_SIZE;
+  // Unique keys over ALL filtered rows (repeated or missing measurement ids never collide).
+  const rowKeys = useMemo(() => measurementRowKeys(filteredRows), [filteredRows]);
+  const pageEntries = useMemo<PageEntry[]>(
+    () =>
+      filteredRows.slice(pageStart, pageStart + PAGE_SIZE).map((row, i) => ({
+        row,
+        key: rowKeys[pageStart + i],
+        position: pageStart + i + 1,
+      })),
+    [filteredRows, pageStart, rowKeys],
+  );
+  const showSourceColumn = sourceIndex.size > 1;
+  const sharedCue = useMemo(
+    () => sharedRowCue(filteredRows.map((row) => row.source_dra_id), displayedRowsRelease),
+    [filteredRows, displayedRowsRelease],
+  );
+  const locationBySample = useMemo(() => {
+    const out = new Map<string, SampleLocationState>();
+    for (const row of filteredRows) {
+      const key = `${row.sample_id}|${row.coordinate_quality_tier ?? 'none'}`;
+      if (!out.has(key)) out.set(key, resolveSampleLocation(locationLookup, row.sample_id, row.coordinate_quality_tier));
+    }
+    return out;
+  }, [filteredRows, locationLookup]);
+  const locationOf = (row: MeasurementRow): SampleLocationState =>
+    locationBySample.get(`${row.sample_id}|${row.coordinate_quality_tier ?? 'none'}`) ??
+    resolveSampleLocation(locationLookup, row.sample_id, row.coordinate_quality_tier);
+  const notes = useMemo(
+    () => measurementNotes(filteredRows, displayedRowsRelease, sharedCue, locationBySample),
+    [filteredRows, displayedRowsRelease, sharedCue, locationBySample],
+  );
+  // While the rows reload the open record is kept (shown as refreshing, never with old values).
+  const availableRecordKeys = useMemo<ReadonlySet<string> | 'loading'>(
+    () => (isLoading ? 'loading' : new Set(errorMessage ? [] : pageEntries.map((entry) => entry.key))),
+    [errorMessage, isLoading, pageEntries],
+  );
+  const recordContext = `${coverageMode ? 'coverage' : 'measurements'}::${selectedIdKey}::${filterKey}::${currentPage}`;
+  const disclosure = useRecordDisclosure('measurements', recordContext, availableRecordKeys, MEASUREMENT_TABLE_REGION_ID);
+  const openEntry =
+    coverageMode || isLoading ? null : pageEntries.find((entry) => entry.key === disclosure.openKey) ?? null;
+  const recordOpen = !coverageMode && disclosure.openKey !== null;
+  const [coverageRecordOpen, setCoverageRecordOpen] = useState(false);
+  // Coverage renders its details region into this slot (display: contents), so its sticky anchor is
+  // a direct flex child of the scroll-clipped workbench body, exactly like the Measurements one.
+  const [coverageDetailSlot, setCoverageDetailSlot] = useState<HTMLDivElement | null>(null);
+  // Controls painted under an open record details area are inert (never focused or clicked unseen).
+  const underDetails = recordOpen || (coverageMode && coverageRecordOpen);
   const activeFilters =
     hasActiveMatrixMapFilters(filterState) || Boolean(filterState.surveyed_only);
   const substanceOptions = useMemo(() => extractSubstanceOptions(rows), [rows]);
@@ -400,9 +479,34 @@ export function MatrixMapRightPanel({
         </button>
       </div>
 
-      <div className="flex-1 min-h-0 overflow-hidden p-4 flex flex-col gap-3">
+      <div id={WORKBENCH_BODY_ID} tabIndex={-1} role="group" aria-label="Measurement workbench" className="relative flex-1 min-h-0 overflow-hidden p-4 flex flex-col gap-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500">
+        {/* Record details: FIRST child so its sticky anchor stays at the body's visible top. */}
+        {coverageMode && (
+          <div ref={setCoverageDetailSlot} className="contents" data-testid="matrix-map-coverage-record-slot" />
+        )}
+        {!coverageMode && selectedSampleIds.length > 0 && (
+          <RecordDetailRegion
+            scope="measurements"
+            open={recordOpen}
+            title={openEntry ? measurementRecordTitle(openEntry.row) : 'Refreshing this record'}
+            onClose={disclosure.close}
+          >
+            {recordOpen && !openEntry && (
+              <p data-testid="matrix-map-measurements-record-refreshing">Loading the current values for this record.</p>
+            )}
+            {openEntry && (
+              <MeasurementRecordBody
+                row={openEntry.row}
+                source={sourceIndex.get(sourceKeyOf(openEntry.row.source_dra_id)) ?? null}
+                release={displayedRowsRelease}
+                location={locationOf(openEntry.row)}
+                onShowOnMap={() => requestPanToSample(openEntry.row.sample_id)}
+              />
+            )}
+          </RecordDetailRegion>
+        )}
         {!coverageMode && (
-        <div className="shrink-0">
+        <div className="shrink-0" inert={underDetails || undefined}>
           <FilterControls
             filterState={filterState}
             onFilterState={setFilterState}
@@ -441,6 +545,7 @@ export function MatrixMapRightPanel({
                 role="group"
                 aria-label="Workbench view"
                 data-testid="matrix-map-view-switch"
+                inert={underDetails || undefined}
                 className="flex shrink-0 gap-1"
               >
                 {(['measurements', 'coverage'] as const).map((mode) => (
@@ -467,12 +572,16 @@ export function MatrixMapRightPanel({
                 expectedKey={coverageExpectedKey}
                 sampleIds={selectedSampleIds}
                 isAdmin={isAdmin}
+                locationLookup={locationLookup}
+                onRecordOpenChange={setCoverageRecordOpen}
+                detailSlot={coverageDetailSlot}
               />
             )}
 
             {!coverageMode && samplesWithPositionsButNoRows > 0 && (
               <p
                 data-testid="matrix-map-coverage-hint"
+                inert={underDetails || undefined}
                 className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 dark:border-slate-700 dark:bg-slate-900/30 dark:text-slate-300"
               >
                 This sample has recorded source positions but no measurements; see Coverage.
@@ -480,7 +589,7 @@ export function MatrixMapRightPanel({
             )}
 
             {!coverageMode && hiddenSelectedSampleIds.length > 0 && activeFilters && (
-              <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
+              <div inert={underDetails || undefined} className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
                 <p>
                   {hiddenSelectedSampleIds.length} selected {hiddenSelectedSampleIds.length === 1 ? 'sample is' : 'samples are'} outside the active filters.
                 </p>
@@ -504,7 +613,7 @@ export function MatrixMapRightPanel({
             )}
 
             {isAdmin && !coverageMode && (
-              <div className="space-y-2">
+              <div className="space-y-2" inert={underDetails || undefined}>
                 <button
                   type="button"
                   onClick={() => void exportMeasurementRows({
@@ -549,25 +658,30 @@ export function MatrixMapRightPanel({
                     scopeText={measurementScopeText(filteredRows.length, sharedMedium)}
                     items={Array.from(sourceIndex.values())}
                     release={displayedRowsRelease}
+                    notes={notes}
+                    inert={underDetails}
                   />
                 )}
+                {/* The table and pager are inert while a record's details are open: rows painted under
+                    the details can never be focused or clicked unseen (close with Close or Escape). */}
+                <div className="contents" inert={underDetails || undefined} data-testid="matrix-map-measurement-table-block">
                 <MeasurementTable
-                  rows={pageRows}
+                  entries={pageEntries}
                   sourceIndex={sourceIndex}
                   showMedium={sharedMedium === null}
+                  showSource={showSourceColumn}
+                  showRowCues={sharedCue === null}
                   isFocused={isFocused}
-                  activeRowKey={activeRowKey}
-                  onRowClick={(row) => {
-                    setActiveRowKey(getMeasurementRowKey(row));
-                    // Unlocated rows have no map position: highlight the row only, no pan request.
-                    if (row.coordinate_quality_tier !== null) requestPanToSample(row.sample_id);
-                  }}
+                  openKey={disclosure.openKey}
+                  onToggle={disclosure.toggle}
+                  locationOf={locationOf}
                 />
                 <Pagination
                   currentPage={currentPage}
                   pageCount={pageCount}
                   onPage={setPage}
                 />
+                </div>
               </>
             )}
           </div>
@@ -973,44 +1087,197 @@ export function measurementScopeText(filteredCount: number, sharedMedium: string
   return `${rowsText} Medium: ${sharedMedium === '' ? 'not recorded' : sharedMedium} (same for every row).`;
 }
 
+interface PageEntry {
+  row: MeasurementRow;
+  key: string;
+  /** 1-based position among ALL filtered rows (used in the row button's unique accessible name). */
+  position: number;
+}
+
+function displayDate(row: MeasurementRow): string {
+  return row.date_precision === 'undated' || row.event_date === null ? 'undated' : row.event_date;
+}
+
+export function measurementRecordTitle(row: MeasurementRow): string {
+  return `${row.substance_display_name || 'Substance not named'} at ${row.sample_station_id}, ${displayDate(row)}`;
+}
+
+function plural(n: number, one: string, many: string): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+/** Plain notes for "What to know about these results", over ALL filtered rows (before pagination). */
+export function measurementNotes(
+  rows: readonly MeasurementRow[],
+  release: RowsReleaseState,
+  sharedCue: string | null,
+  locationBySample: ReadonlyMap<string, SampleLocationState>,
+): string[] {
+  const notes: string[] = [];
+  if (rows.length === 0) return notes;
+  if (release.status === 'pending') {
+    notes.push('Release state is still being checked; every row is marked until it is known.');
+  } else if (release.status === 'unknown') {
+    notes.push('Release state could not be read; every row is marked "Release state unknown".');
+  } else if (sharedCue === null) {
+    notes.push('Release restrictions differ between rows; each affected row is marked in its Details column.');
+  } else if (sharedCue !== '') {
+    notes.push(`All ${plural(rows.length, 'row', 'rows')}: ${sharedCue}.`);
+  }
+  const counts: Record<ResultDisplay['kind'], number> = {
+    measured: 0, less_than: 0, limit_unavailable: 0, status_unknown: 0, check: 0,
+  };
+  for (const row of rows) counts[formatMeasurementResult(row).kind] += 1;
+  if (counts.less_than > 0) {
+    notes.push(`${plural(counts.less_than, 'result is', 'results are')} below the detection limit, shown as "<" and the limit.`);
+  }
+  const flagged: string[] = [];
+  if (counts.check > 0) flagged.push(`${counts.check} "Check result"`);
+  if (counts.limit_unavailable > 0) flagged.push(`${counts.limit_unavailable} "Limit unavailable"`);
+  if (counts.status_unknown > 0) flagged.push(`${counts.status_unknown} "Status unknown"`);
+  if (flagged.length > 0) {
+    notes.push(`Incomplete or inconsistent results: ${flagged.join(', ')}. They are not shown as detections; open a row to see the values received.`);
+  }
+  let unavailable = 0;
+  let conflict = 0;
+  for (const row of rows) {
+    const loc = locationBySample.get(`${row.sample_id}|${row.coordinate_quality_tier ?? 'none'}`);
+    if (loc?.state === 'unavailable') unavailable += 1;
+    if (loc?.state === 'conflict') conflict += 1;
+  }
+  if (unavailable > 0) notes.push(`Coordinates unavailable for ${plural(unavailable, 'row', 'rows')}; no location is guessed.`);
+  if (conflict > 0) notes.push(`Location conflict for ${plural(conflict, 'row', 'rows')}; no coordinates are shown for them.`);
+  return notes;
+}
+
+function ResultCell({ display }: { display: ResultDisplay }) {
+  if (display.kind === 'measured' || display.kind === 'less_than') {
+    return (
+      <span data-testid="matrix-map-row-result" data-result-kind={display.kind} className="inline-flex flex-wrap items-center gap-1">
+        <span>{display.text}</span>
+        {display.qualifierNote && (
+          <span data-testid="matrix-map-row-result-qualifier" className="rounded bg-slate-100 px-1 text-[10px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+            {display.qualifierNote}
+          </span>
+        )}
+      </span>
+    );
+  }
+  return (
+    <span
+      data-testid="matrix-map-row-result"
+      data-result-kind={display.kind}
+      className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/40 dark:text-amber-200"
+    >
+      {display.text}
+    </span>
+  );
+}
+
+function LocationCell({ location }: { location: SampleLocationState }) {
+  const { primary, qualifier } = locationCellText(location);
+  const flagged = location.state === 'unavailable' || location.state === 'conflict';
+  return (
+    <span data-testid="matrix-map-row-location" data-location-state={location.state} className="block">
+      <span className={cn('block whitespace-nowrap', flagged && 'font-semibold text-amber-800 dark:text-amber-200')}>{primary}</span>
+      {qualifier && <span className="block text-[10px] text-slate-500 dark:text-slate-400">{qualifier}</span>}
+    </span>
+  );
+}
+
+function MeasurementRecordBody({
+  row,
+  source,
+  release,
+  location,
+  onShowOnMap,
+}: {
+  row: MeasurementRow;
+  source: ReturnType<SourceIndex['get']> | null;
+  release: RowsReleaseState;
+  location: SampleLocationState;
+  onShowOnMap: () => void;
+}) {
+  const display = formatMeasurementResult(row);
+  const received = (value: string | number | null) => (value === null ? 'Not provided' : String(value) === '' ? 'Blank' : String(value));
+  const items = source ? [source] : [];
+  const showRelease = releaseVocabularyApplies(items, release);
+  const { kind, dra } = sourceReleaseOf(row.source_dra_id, release);
+  return (
+    <>
+      <DetailSection heading="Result">
+        <p data-testid="matrix-map-record-result" className="mb-1">
+          <span className="font-semibold">{display.text}</span>
+          {display.qualifierNote ? ` (${display.qualifierNote})` : ''}
+          {row.unit && (display.kind === 'measured' || display.kind === 'less_than') ? ` ${row.unit}` : ''}. {display.explanation}
+        </p>
+        <FieldList
+          fields={[
+            { label: 'Value received', value: received(row.value), testId: 'matrix-map-record-value' },
+            { label: 'Unit', value: received(row.unit) },
+            { label: 'Qualifier', value: received(row.qualifier) },
+            { label: 'Detection limit', value: received(row.detection_limit), testId: 'matrix-map-record-detection-limit' },
+            { ...censoringField(display, row.censored), testId: 'matrix-map-record-censoring' },
+            { label: 'Medium', value: row.medium === '' ? 'Not recorded' : row.medium },
+            { label: 'Date', value: displayDate(row) },
+          ]}
+        />
+      </DetailSection>
+      <LocationDetail scope="measurements" location={location} onShowOnMap={onShowOnMap} />
+      {source ? (
+        <DetailSection heading="Source">
+          <p className="flex flex-wrap items-center gap-1.5">
+            <SourceOrdinalBadge ordinal={source.ordinal} />
+            <span className="font-semibold">{sourceLabel(source)}</span>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">{sourceDescriptor(source, 'measurements')}</span>
+          </p>
+          {showRelease && <div className="mt-1"><ReleaseBadges kind={kind} dra={dra} /></div>}
+          <SourceDetailsBody
+            item={source}
+            scope="measurements"
+            release={release}
+            showRelease={showRelease}
+            caveatTestId="matrix-map-record-caveat-text"
+          />
+        </DetailSection>
+      ) : (
+        <DetailSection heading="Source">
+          <p>Source not recorded.</p>
+        </DetailSection>
+      )}
+    </>
+  );
+}
+
 function MeasurementTable({
-  rows,
+  entries,
   sourceIndex,
   showMedium,
+  showSource,
+  showRowCues,
   isFocused,
-  activeRowKey,
-  onRowClick,
+  openKey,
+  onToggle,
+  locationOf,
 }: {
-  rows: MeasurementRow[];
+  entries: PageEntry[];
   sourceIndex: SourceIndex;
   showMedium: boolean;
+  showSource: boolean;
+  /** False when every filtered row shares the same release statement (then stated once in the notes). */
+  showRowCues: boolean;
   isFocused: boolean;
-  activeRowKey: string | null;
-  onRowClick: (row: MeasurementRow) => void;
+  openKey: string | null;
+  onToggle: (key: string) => void;
+  locationOf: (row: MeasurementRow) => SampleLocationState;
 }) {
   // S8: rows are classified ONLY by the release state that was read together with them, and never
   // while the release state is reloading: a newer snapshot may have changed or removed what these
-  // rows show, so they say "Checking release state" until refetched (luna M8 P2-1).
+  // rows show, so they say "Checking release state" until refetched (luna M8 P2-1). Pending and
+  // unknown always keep a per-row cue (fail closed: a release-controlled row never looks ordinary).
   const rowsRelease = useDisplayedRowsRelease();
-  // Rows whose caveat disclosure is open (by row key). Opening one shows the complete caveat and
-  // attribution in a detail row directly under it; focus stays on the toggle button.
-  const [openCaveatRows, setOpenCaveatRows] = useState<ReadonlySet<string>>(() => new Set());
-  const toggleCaveatRow = (rowKey: string) =>
-    setOpenCaveatRows((prev) => {
-      const next = new Set(prev);
-      if (next.has(rowKey)) next.delete(rowKey);
-      else next.add(rowKey);
-      return next;
-    });
-  const columnCount = tableHeaders(showMedium).length;
-  // Fail closed (sol final P2): release-controlled rows must never look ordinary. The per-row
-  // release cell is trusted only when the rows came with their release map ('ok') or the
-  // deployment is baseline; otherwise every row says the state is not known.
-  const releaseKnown = rowsRelease.status === 'ok' || rowsRelease.status === 'baseline';
-  const releaseByDra = rowsRelease.status === 'ok' ? rowsRelease.byDraId : EMPTY_RELEASE_MAP;
-  const releaseUnknownLabel =
-    rowsRelease.status === 'unknown' ? 'Release state unknown' : 'Checking release state';
-  if (rows.length === 0) {
+  const headers = tableHeaders(showMedium, showSource);
+  if (entries.length === 0) {
     return (
       <div className="rounded-lg border border-slate-200 p-4 text-xs text-slate-500 dark:border-slate-700 dark:text-slate-400">
         No measurements match the current filters.
@@ -1020,9 +1287,13 @@ function MeasurementTable({
 
   return (
     <div
+      id={MEASUREMENT_TABLE_REGION_ID}
       data-testid="matrix-map-measurement-table-scroll"
+      role="region"
+      aria-label="Measurement rows"
+      tabIndex={0}
       className={cn(
-        'min-h-[260px] flex-1 overflow-auto rounded-lg border border-slate-200 dark:border-slate-700',
+        'min-h-[200px] flex-1 overflow-auto rounded-lg border border-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:border-slate-700',
         // NO print: reset here, deliberately. This cap looks like a print-clipping defect and is
         // listed as one in docs/PRINT_CLIPPING_BACKLOG_2026_08_16.md, but adding
         // `print:max-h-none print:overflow-visible` here is a NO-OP: this panel renders only
@@ -1037,12 +1308,13 @@ function MeasurementTable({
       )}
       style={{ scrollbarGutter: 'stable both-edges' }}
     >
-      <table className="min-w-[760px] text-left text-xs">
+      <table className="min-w-[640px] w-full text-left text-xs">
         <thead className="text-slate-600 dark:text-slate-300">
           <tr>
-            {tableHeaders(showMedium).map((header) => (
+            {headers.map((header) => (
               <th
                 key={header}
+                scope="col"
                 className="sticky top-0 z-10 bg-slate-100 px-2 py-2 font-semibold dark:bg-slate-900"
               >
                 {header}
@@ -1051,23 +1323,26 @@ function MeasurementTable({
           </tr>
         </thead>
         <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-          {rows.map((row) => {
-            const rowKey = getMeasurementRowKey(row);
-            const active = activeRowKey === rowKey;
-            const rowDra = row.source_dra_id !== null ? releaseByDra[row.source_dra_id] : undefined;
-            const isReleaseControlled = rowDra !== undefined;
+          {entries.map(({ row, key, position }) => {
+            const open = openKey === key;
             const source = sourceIndex.get(sourceKeyOf(row.source_dra_id));
-            const sourceName = source ? sourceLabel(source) : (row.source_dra_title ?? '');
-            const caveatOpen = openCaveatRows.has(rowKey);
-            const showCaveatToggle = releaseKnown && rowDra !== undefined && hasCaveat(rowDra) && source !== undefined;
+            const sourceName = source ? sourceLabel(source) : '';
+            const cue = rowCueText(row.source_dra_id, rowsRelease);
+            const keepCue = cue !== '' && (showRowCues || rowsRelease.status === 'pending' || rowsRelease.status === 'unknown');
+            const display = formatMeasurementResult(row);
             return (
-              <Fragment key={rowKey}>
               <tr
+                key={key}
+                data-testid="matrix-map-measurement-row"
+                aria-selected={open || undefined}
                 className={cn(
-                  'cursor-pointer bg-white hover:bg-blue-50 dark:bg-slate-950 dark:hover:bg-blue-950/40',
-                  active && 'bg-blue-50 dark:bg-blue-950/40',
+                  'cursor-pointer bg-white align-top hover:bg-blue-50 dark:bg-slate-950 dark:hover:bg-blue-950/40',
+                  open && 'bg-blue-50 dark:bg-blue-950/40',
                 )}
-                onClick={() => onRowClick(row)}
+                onClick={(event) => {
+                  if (isPassiveRowClick(event)) return;
+                  onToggle(key);
+                }}
               >
                 <td className="px-2 py-2 font-semibold text-slate-800 dark:text-slate-100">
                   {row.sample_station_id}
@@ -1082,115 +1357,50 @@ function MeasurementTable({
                   )}
                 </td>
                 <td className="px-2 py-2 text-slate-600 dark:text-slate-300">{row.substance_display_name}</td>
-                <td className="whitespace-nowrap px-2 py-2 text-slate-600 dark:text-slate-300">{formatCell(row.value)}</td>
-                <td className="whitespace-nowrap px-2 py-2 text-slate-600 dark:text-slate-300">{row.unit ?? ''}</td>
                 <td className="whitespace-nowrap px-2 py-2 text-slate-600 dark:text-slate-300">
-                  {/* Qualifier as stored, plus the stored detection limit when there is one (display only). */}
-                  {row.qualifier ?? ''}
-                  {row.detection_limit !== null && String(row.detection_limit).trim() !== '' && (
-                    <>
-                      {row.qualifier ? ' ' : null}
-                      <span data-testid="matrix-map-row-detection-limit" className="text-[10px] text-slate-500 dark:text-slate-400">
-                        DL {formatCell(row.detection_limit)}
-                      </span>
-                    </>
-                  )}
+                  <ResultCell display={display} />
                 </td>
-                <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
-                  {/* censored is boolean | null. A two-state ternary would render an UNKNOWN
-                      detect/non-detect status as a confirmed detection, which is an assertion
-                      the data does not support. Degrade honestly, the way filter-measurements.ts
-                      already does with its explicit === comparisons. */}
-                  {row.censored === null ? (
-                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:bg-slate-800 dark:text-slate-400">
-                      unknown
-                    </span>
-                  ) : row.censored ? (
-                    'Censored'
-                  ) : (
-                    'Detected'
-                  )}
-                </td>
+                <td className="whitespace-nowrap px-2 py-2 text-slate-600 dark:text-slate-300">{row.unit ?? ''}</td>
                 {showMedium && (
                   <td className="px-2 py-2 capitalize text-slate-600 dark:text-slate-300">{row.medium}</td>
                 )}
-                <td
-                  className="px-2 py-2 capitalize text-slate-600 dark:text-slate-300"
-                  title={
-                    row.coordinate_quality_tier === null || row.coordinate_quality_tier === 'high'
-                      ? undefined
-                      : COORD_TIER_CAPTION[row.coordinate_quality_tier]
-                  }
-                >
-                  {row.coordinate_quality_tier === null ? (
-                    'No location'
-                  ) : (
-                    <>
-                      <span>{COORD_TIER_LABEL[row.coordinate_quality_tier]}</span>
-                      {row.coordinate_quality_tier !== 'high' && (
-                        <span className="ml-1 normal-case text-[10px] text-slate-500 dark:text-slate-400">(approximate)</span>
-                      )}
-                    </>
-                  )}
-                </td>
                 <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
-                  <span className="inline-flex max-w-[14rem] items-start gap-1">
-                    {source && <SourceOrdinalBadge ordinal={source.ordinal} label={sourceName} />}
-                    <span className="truncate" title={sourceName} aria-hidden={source ? true : undefined}>
-                      {sourceName}
-                    </span>
-                  </span>
-                  {isReleaseControlled && (
-                    <span
-                      data-testid="matrix-map-release-controlled-marker"
-                      title="Release-controlled DRA"
-                      className="ml-1 rounded bg-amber-100 px-1 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-800 dark:bg-amber-900/40 dark:text-amber-200"
-                    >
-                      Release-controlled
-                    </span>
-                  )}
+                  <LocationCell location={locationOf(row)} />
                 </td>
-                <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
-                  {releaseKnown ? (
-                    rowDra ? (
-                      <span className="inline-flex flex-wrap items-center gap-1">
-                        {rowReleaseCue(rowDra) !== '' && <span>{rowReleaseCue(rowDra)}</span>}
-                        {hasCaveat(rowDra) && source && (
-                          <button
-                            type="button"
-                            data-testid="matrix-map-row-caveat"
-                            aria-label={`Full caveat for source ${source.ordinal}`}
-                            aria-expanded={caveatOpen}
-                            aria-controls={caveatOpen ? rowCaveatDetailId('measurements', rowKey) : undefined}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              toggleCaveatRow(rowKey);
-                            }}
-                            className="rounded border border-amber-300 px-1 text-[10px] font-semibold text-amber-800 hover:bg-amber-50 dark:border-amber-700 dark:text-amber-200"
-                          >
-                            Caveat
-                          </button>
-                        )}
+                {showSource && (
+                  <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
+                    <span className="inline-flex max-w-[12rem] items-start gap-1">
+                      {source && <SourceOrdinalBadge ordinal={source.ordinal} label={sourceName} />}
+                      <span className="truncate" aria-hidden={source ? true : undefined}>
+                        {sourceName}
                       </span>
-                    ) : null
-                  ) : (
-                    <span
-                      data-testid="matrix-map-release-unknown"
-                      className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-800 dark:bg-amber-900/40 dark:text-amber-200"
-                    >
-                      {releaseUnknownLabel}
                     </span>
-                  )}
+                  </td>
+                )}
+                <td className="px-2 py-2 text-slate-600 dark:text-slate-300">
+                  <span className="inline-flex flex-wrap items-center gap-1">
+                    {/* Persistent row attribution: the compact source badge stays on every row; the
+                        named Source column appears only when the rows have more than one source. */}
+                    {!showSource && source && <SourceOrdinalBadge ordinal={source.ordinal} />}
+                    <button
+                      type="button"
+                      id={recordButtonId('measurements', key)}
+                      data-testid="matrix-map-row-details"
+                      aria-label={`Details for row ${position}: ${row.substance_display_name || 'substance not named'}, ${row.sample_station_id}, ${displayDate(row)}`}
+                      aria-expanded={open}
+                      aria-controls={recordRegionId('measurements')}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onToggle(key);
+                      }}
+                      className="rounded border border-blue-300 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 hover:bg-blue-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:border-blue-700 dark:text-blue-200"
+                    >
+                      Details
+                    </button>
+                    {keepCue && <RowCue text={cue} testId="matrix-map-row-release-cue" />}
+                  </span>
                 </td>
               </tr>
-              {showCaveatToggle && caveatOpen && source && (
-                <tr id={rowCaveatDetailId('measurements', rowKey)} className="bg-amber-50/60 dark:bg-amber-950/20">
-                  <td colSpan={columnCount} className="px-3 py-2">
-                    <RowCaveatDetail item={source} scope="measurements" release={rowsRelease} />
-                  </td>
-                </tr>
-              )}
-              </Fragment>
             );
           })}
         </tbody>
@@ -1247,7 +1457,8 @@ function normalizeMeasurementRow(value: unknown): MeasurementRow | null {
   return {
     sample_id: row.sample_id,
     sample_display_name: stringField(row.sample_display_name) || stringField(row.display_name) || row.sample_id,
-    sample_station_id: stringField(row.sample_station_id) || stringField(row.station_id) || row.sample_id,
+    // Never fall back to the internal sample id: it would become a display name and accessible label.
+    sample_station_id: stringField(row.sample_station_id) || stringField(row.station_id) || 'Sample not named',
     sample_event_id: nullableString(row.sample_event_id),
     // nullableString (NOT stringField): an undated row must stay null so the filter null-guard works.
     event_date: nullableString(row.event_date),
@@ -1269,7 +1480,8 @@ function normalizeMeasurementRow(value: unknown): MeasurementRow | null {
     coordinate_quality_tier: coordinateTier(row.coordinate_quality_tier),
     classification: classification(row.classification),
     source_dra_id: nullableString(row.source_dra_id),
-    source_dra_title: nullableString(row.source_dra_title) || nullableString(row.dra_title),
+    // Keep a received empty title as received (shown as a blank under Technical details).
+    source_dra_title: typeof row.source_dra_title === 'string' ? row.source_dra_title : nullableString(row.dra_title),
     source_dra_citation: nullableString(row.source_dra_citation),
   };
 }
@@ -1296,19 +1508,34 @@ function createFilterKey(filterState: MatrixMapFilterState) {
   return JSON.stringify(filterState);
 }
 
-function getMeasurementRowKey(row: MeasurementRow) {
-  if (row.measurement_id) return row.measurement_id;
-  // No measurement_id (defensive fallback): event_date is null for undated rows, so use an explicit
-  // sentinel plus the event/unit/value discriminators to avoid React-key collisions among multiple
-  // undated rows for the same sample + substance.
-  return [
-    row.sample_id,
-    row.substance_id ?? row.substance_display_name,
-    row.event_date ?? 'undated',
-    row.sample_event_id ?? '',
-    row.unit ?? '',
-    row.value ?? '',
-  ].join('-');
+/**
+ * Unambiguous content identity of a row: every field of the normalized row, in a fixed order (JSON, so
+ * two rows share it only when they are identical in every field).
+ */
+const MEASUREMENT_KEY_FIELDS: ReadonlyArray<keyof MeasurementRow> = [
+  'measurement_id', 'sample_id', 'sample_display_name', 'sample_station_id', 'sample_event_id', 'event_date',
+  'date_precision', 'medium', 'substance_id', 'substance_key', 'substance_display_name', 'value', 'unit',
+  'detection_limit', 'qualifier', 'censored', 'coordinate_quality_tier', 'classification', 'source_dra_id',
+  'source_dra_title', 'source_dra_citation',
+];
+function measurementContentKey(row: MeasurementRow): string {
+  return JSON.stringify(MEASUREMENT_KEY_FIELDS.map((field) => row[field]));
+}
+
+/**
+ * Stable record keys over ALL filtered rows. A measurement id that occurs once is the key. A missing or
+ * repeated id uses the full content identity, so a reorder in a refresh can never rebind open details
+ * to a different record; only rows identical in every field share a base and get an occurrence suffix
+ * (rebinding between identical rows shows identical content).
+ */
+export function measurementRowKeys(rows: readonly MeasurementRow[]): string[] {
+  const idCounts = new Map<string, number>();
+  for (const row of rows) {
+    if (row.measurement_id) idCounts.set(row.measurement_id, (idCounts.get(row.measurement_id) ?? 0) + 1);
+  }
+  return uniqueRowKeys(rows, (row) =>
+    row.measurement_id && idCounts.get(row.measurement_id) === 1 ? `id:${row.measurement_id}` : `row:${measurementContentKey(row)}`,
+  );
 }
 
 function stringField(value: unknown) {
@@ -1325,9 +1552,12 @@ function scalarField(value: unknown) {
 }
 
 function coordinateTier(value: unknown): CoordinateQualityTier | null {
-  // null (no verified location) must NOT be coerced to 'low' (which would read "Manual").
+  // null (no verified location) must NOT be coerced to 'low' (which would read "Manual"). An
+  // unrecognised tier is not a verified location either: it becomes null, so the location display
+  // fails closed (conflict / unavailable, or "No location" only for a confirmed unlocated sample) and
+  // never claims a quality or offers Show on map. The tier is used only by this panel's display.
   if (value === null || value === undefined) return null;
-  return value === 'high' || value === 'medium' || value === 'low' ? value : 'low';
+  return value === 'high' || value === 'medium' || value === 'low' ? value : null;
 }
 
 function classification(value: unknown): Classification {
@@ -1381,8 +1611,4 @@ async function downloadCsvResponse(response: Response) {
   anchor.download = filenameMatch?.[1] ?? 'matrix-map-measurements.csv';
   anchor.click();
   URL.revokeObjectURL(url);
-}
-
-function formatCell(value: string | number | null) {
-  return value === null ? '' : String(value);
 }
